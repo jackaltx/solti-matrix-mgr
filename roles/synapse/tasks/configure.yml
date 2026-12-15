@@ -1,0 +1,50 @@
+---
+- name: Write homeserver.yaml (holds secrets; not world-readable)
+  ansible.builtin.template:
+    src: homeserver.yaml.j2
+    dest: "{{ synapse_config_file }}"
+    owner: root
+    group: matrix-synapse
+    mode: "0640"
+  no_log: "{{ synapse_no_log }}"
+  notify: Restart synapse
+
+- name: Write conf.d/server_name.yaml and report_stats.yaml
+  ansible.builtin.copy:
+    dest: "{{ synapse_config_dir }}/conf.d/{{ item.file }}"
+    content: "# Managed by Ansible (solti-builder synapse)\n{{ item.line }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - { file: server_name.yaml, line: "server_name: {{ synapse_server_name }}" }
+    - { file: report_stats.yaml, line: "report_stats: {{ synapse_report_stats | bool | lower }}" }
+  loop_control:
+    label: "{{ item.file }}"
+  notify: Restart synapse
+
+- name: Write the given signing key (rebuilding a known server)
+  ansible.builtin.copy:
+    content: "{{ synapse_signing_key | trim }}\n"
+    dest: "{{ synapse_signing_key_file }}"
+    owner: matrix-synapse
+    group: matrix-synapse
+    mode: "0600"
+  no_log: "{{ synapse_no_log }}"
+  when: synapse_signing_key | length > 0
+  notify: Restart synapse
+
+- name: Media store directory
+  ansible.builtin.file:
+    path: "{{ synapse_media_store_path }}"
+    state: directory
+    owner: matrix-synapse
+    group: matrix-synapse
+    mode: "0750"
+
+# The package's first start ran on its default SQLite config before ours was written
+- name: Remove the package's first-start SQLite database (PostgreSQL is configured)
+  ansible.builtin.file:
+    path: "/var/lib/matrix-synapse/{{ item }}"
+    state: absent
+  loop: [homeserver.db, homeserver.db-shm, homeserver.db-wal]

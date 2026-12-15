@@ -1,0 +1,44 @@
+# Managed by Ansible (solti-builder synapse role). Do not edit.
+# server_name and report_stats: conf.d/. Logging: the package's log.yaml
+# (/var/log/matrix-synapse/homeserver.log).
+
+pid_file: "/var/run/matrix-synapse.pid"
+public_baseurl: {{ synapse_public_baseurl | to_json }}
+serve_server_wellknown: {{ synapse_serve_server_wellknown | bool | lower }}
+
+listeners:
+  - port: {{ synapse_port }}
+    tls: false
+    type: http
+    x_forwarded: true
+    bind_addresses: {{ synapse_bind_addresses | to_json }}
+    resources:
+      - names: [client, federation]
+        compress: false
+
+database:
+  name: psycopg2
+  args:
+    user: {{ synapse_db_user | to_json }}
+    password: {{ synapse_db_password | to_json }}
+    database: {{ synapse_db_name | to_json }}
+    host: {{ synapse_db_host | to_json }}
+    port: {{ synapse_db_port }}
+    cp_min: 5
+    cp_max: 10
+
+log_config: "/etc/matrix-synapse/log.yaml"
+media_store_path: {{ synapse_media_store_path | to_json }}
+max_upload_size: {{ synapse_max_upload_size | to_json }}
+signing_key_path: {{ synapse_signing_key_file | to_json }}
+
+registration_shared_secret: {{ synapse_registration_shared_secret | to_json }}
+macaroon_secret_key: {{ synapse_macaroon_secret_key | to_json }}
+form_secret: {{ synapse_form_secret | to_json }}
+enable_registration: {{ synapse_enable_registration | bool | lower }}
+
+trusted_key_servers:
+{% for server in synapse_trusted_key_servers %}
+  - server_name: {{ server | to_json }}
+{% endfor %}
+suppress_key_server_warning: true

@@ -1,0 +1,32 @@
+---
+- name: Write the admin password to a temporary file (keeps it off the command line)
+  ansible.builtin.copy:
+    content: "{{ synapse_admin_password }}"
+    dest: /root/.synapse-admin-password
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: "{{ synapse_no_log }}"
+  changed_when: false
+
+- name: Create the admin user (kept if it exists)
+  ansible.builtin.command:
+    argv:
+      - "{{ synapse_venv }}/bin/register_new_matrix_user"
+      - --config
+      - "{{ synapse_config_file }}"
+      - --user
+      - "{{ synapse_admin_user }}"
+      - --password-file
+      - /root/.synapse-admin-password
+      - --admin
+      - --exists-ok
+      - "http://127.0.0.1:{{ synapse_port }}"
+  register: _synapse_admin
+  changed_when: "'already' not in (_synapse_admin.stdout ~ _synapse_admin.stderr) | lower"
+
+- name: Remove the temporary password file
+  ansible.builtin.file:
+    path: /root/.synapse-admin-password
+    state: absent
+  changed_when: false

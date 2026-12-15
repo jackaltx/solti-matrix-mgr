@@ -1,0 +1,38 @@
+---
+- name: Add the matrix.org signing key
+  ansible.builtin.get_url:
+    url: "{{ synapse_repo_url }}matrix-org-archive-keyring.gpg"
+    dest: "{{ synapse_keyring }}"
+    mode: "0644"
+
+- name: Add the matrix.org repository (deb822; needs no gpg on the host)
+  ansible.builtin.deb822_repository:
+    name: matrix-org
+    types: [deb]
+    uris: ["{{ synapse_repo_url }}"]
+    suites: ["{{ ansible_facts['distribution_release'] }}"]
+    components: [main]
+    signed_by: "{{ synapse_keyring }}"
+    state: present
+
+# The package asks these at install time; answering first makes the install non-interactive
+- name: Preseed the server name
+  ansible.builtin.debconf:
+    name: matrix-synapse-py3
+    question: matrix-synapse/server-name
+    value: "{{ synapse_server_name }}"
+    vtype: string
+
+- name: Preseed usage reporting
+  ansible.builtin.debconf:
+    name: matrix-synapse-py3
+    question: matrix-synapse/report-stats
+    value: "{{ synapse_report_stats | bool | lower }}"
+    vtype: boolean
+
+- name: Install matrix-synapse-py3
+  ansible.builtin.apt:
+    name: matrix-synapse-py3
+    state: "{{ synapse_package_state }}"
+    update_cache: true
+  notify: Restart synapse

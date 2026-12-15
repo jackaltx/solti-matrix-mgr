@@ -1,0 +1,34 @@
+---
+# Synapse from the matrix.org Debian repository, PostgreSQL, listening on localhost behind a
+# reverse proxy. Secrets come from the caller (your secret store); the required ones are asserted.
+
+synapse_server_name: ""                     # required: the Matrix domain (user IDs @x:<this>)
+synapse_public_baseurl: "https://{{ synapse_server_name }}/"
+synapse_serve_server_wellknown: true        # Synapse answers /.well-known/matrix/server itself
+synapse_bind_addresses: ["::1", "127.0.0.1"]
+synapse_port: 8008
+
+synapse_db_host: 127.0.0.1
+synapse_db_port: 5432
+synapse_db_name: synapse
+synapse_db_user: synapse
+synapse_db_password: ""                     # required
+
+synapse_registration_shared_secret: ""      # required (admin tools; never regenerated)
+synapse_macaroon_secret_key: ""             # required
+synapse_form_secret: ""                     # required
+# The server's identity. Empty on a first build: Synapse creates one, the caller saves it.
+# Set it to rebuild the same server.
+synapse_signing_key: ""
+
+synapse_enable_registration: false
+synapse_report_stats: false
+synapse_trusted_key_servers: ["matrix.org"]
+synapse_media_store_path: /var/lib/matrix-synapse/media
+synapse_max_upload_size: 50M
+
+synapse_admin_user: admin                   # created with register_new_matrix_user (admin)
+synapse_admin_password: ""                  # required
+
+synapse_package_state: present              # latest to upgrade
+synapse_no_log: "{{ mylab_nolog | default(true) }}"
