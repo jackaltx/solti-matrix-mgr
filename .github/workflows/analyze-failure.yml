@@ -1,7 +1,7 @@
 ---
 name: Analyze CI Failure
 
-on:
+"on":
   workflow_run:
     workflows: ["End-to-End Integration Test", "Lint and Syntax Check", "Apply-Config Workflow Test"]
     types: [completed]

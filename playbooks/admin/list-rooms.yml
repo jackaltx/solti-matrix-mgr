@@ -80,7 +80,9 @@
       ansible.builtin.debug:
         var: rooms_result
       vars:
-        rooms_result: "{{ rooms_response.json.rooms | map('combine', {}) | map('dict2items') | map('selectattr', 'key', 'in', display_fields) | map('items2dict') | list }}"
+        rooms_result: >-
+          {{ rooms_response.json.rooms | map('combine', {}) | map('dict2items')
+             | map('selectattr', 'key', 'in', display_fields) | map('items2dict') | list }}
         display_fields:
           - room_id
           - name

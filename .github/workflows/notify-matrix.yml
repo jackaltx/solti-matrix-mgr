@@ -1,7 +1,7 @@
 ---
 name: Notify Matrix (reusable)
 
-on:
+"on":
   workflow_call:
     inputs:
       status:
