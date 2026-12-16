@@ -74,3 +74,5 @@ venv/
 .venv/
 env/
 ENV/
+# Claude Code: run from the workspace root; nothing here belongs in this (public) repo
+.claude/
