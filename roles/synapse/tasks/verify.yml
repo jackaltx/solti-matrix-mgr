@@ -1,0 +1,59 @@
+---
+# Check Synapse on localhost: health, client API, server well-known, admin login (then logout).
+# Read-only, so it runs in check mode too (check_mode: false).
+#   include_role: name=synapse tasks_from=verify   (needs synapse_server_name, synapse_admin_password)
+- name: Health
+  check_mode: false
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ synapse_port }}/health"
+    return_content: true
+  register: _synapse_v_health
+  failed_when: _synapse_v_health.status != 200 or _synapse_v_health.content | trim != 'OK'
+
+- name: Client API versions
+  check_mode: false
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ synapse_port }}/_matrix/client/versions"
+  register: _synapse_v_versions
+  failed_when: (_synapse_v_versions.json.versions | default([])) | length == 0
+
+- name: Server well-known names this server
+  check_mode: false
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ synapse_port }}/.well-known/matrix/server"
+    headers:
+      Host: "{{ synapse_server_name }}"
+  register: _synapse_v_wellknown
+  failed_when: (_synapse_v_wellknown.json['m.server'] | default('')) is not search('^' ~ synapse_server_name)
+  when: synapse_serve_server_wellknown | bool
+
+- name: Admin logs in
+  check_mode: false
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ synapse_port }}/_matrix/client/v3/login"
+    method: POST
+    body_format: json
+    body:
+      type: m.login.password
+      identifier: { type: m.id.user, user: "{{ synapse_admin_user }}" }
+      password: "{{ synapse_admin_password }}"
+  register: _synapse_v_login
+  no_log: "{{ synapse_no_log }}"
+
+- name: Admin logs out (no token left behind)
+  check_mode: false
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ synapse_port }}/_matrix/client/v3/logout"
+    method: POST
+    headers:
+      Authorization: "Bearer {{ _synapse_v_login.json.access_token }}"
+    body_format: json
+    body: {}
+  no_log: "{{ synapse_no_log }}"
+
+- name: Summary
+  ansible.builtin.debug:
+    msg: >-
+      Synapse {{ synapse_server_name }}: health OK, client API {{ _synapse_v_versions.json.versions | last }},
+      well-known {{ _synapse_v_wellknown.json['m.server'] | default('not served') }},
+      @{{ synapse_admin_user }}:{{ synapse_server_name }} logs in

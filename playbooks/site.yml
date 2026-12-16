@@ -30,19 +30,32 @@
         msg: "Connected to Synapse {{ synapse_version.version.server_version | default('unknown') }}"
       tags: always
 
-  roles:
-    # Configure homeserver.yaml overlays and appservices
-    - role: jackaltx.solti_matrix_mgr.synapse_config
-      tags: [config, synapse]
-      when: synapse_config_overlays | default({}) | length > 0 or synapse_appservices | default([]) | length > 0
-
-    # Manage users (creates bots, admins, regular users)
-    - role: jackaltx.solti_matrix_mgr.synapse_user
+  tasks:
+    # Manage users (creates bots, admins, regular users). For users + rooms together,
+    # matrix_config is the declarative option.
+    - name: Manage Matrix users
+      jackaltx.solti_matrix_mgr.synapse_user:
+        homeserver_url: "{{ synapse_homeserver_url }}"
+        access_token: "{{ synapse_admin_token }}"
+        user_id: "{{ item.user_id }}"
+        state: "{{ item.state | default('present') }}"
+        password: "{{ item.password | default(omit) }}"
+        displayname: "{{ item.displayname | default(omit) }}"
+        admin: "{{ item.admin | default(false) }}"
+        ratelimit_override: "{{ {'messages_per_second': 0, 'burst_count': 0} if item.ratelimit_disabled | default(false) else omit }}"
+        validate_certs: "{{ synapse_validate_certs | default(true) }}"
+      loop: "{{ synapse_users | default([]) }}"
+      loop_control:
+        label: "{{ item.user_id }}"
+      no_log: "{{ synapse_no_log | default(true) }}"
       tags: [users, synapse]
-      when: synapse_users | default([]) | length > 0
 
-    # Configure hookshot webhooks
-    - role: jackaltx.solti_matrix_mgr.hookshot_webhook
+    # Configure hookshot webhooks (after users: the hookshot bot must exist)
+    - name: Hookshot webhooks
+      ansible.builtin.include_role:
+        name: jackaltx.solti_matrix_mgr.hookshot_webhook
+        apply:
+          tags: [webhooks, hookshot]
       tags: [webhooks, hookshot]
       when: hookshot_webhooks | default([]) | length > 0
 

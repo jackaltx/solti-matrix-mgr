@@ -1,6 +1,8 @@
 # SOLTI Matrix Manager Collection (jackaltx.solti_matrix_mgr)
 
-Ansible collection for managing Matrix Synapse homeservers and providing a **Reliable Data Plane** for structured system events and notifications.
+Ansible collection for Matrix Synapse homeservers, from install to day-2: a `synapse` role that
+builds the server (day 0), Admin API modules that manage its users and rooms (day 1/2), and a
+**Reliable Data Plane** for structured system events and notifications.
 
 ## Overview
 
@@ -10,7 +12,8 @@ This collection is designed for technical operators and automation tools (like *
 - **Self-Healing Authentication**: Modules automatically detect expired tokens and re-authenticate using provided credentials.
 - **Local Token Caching**: Reduces API load and prevents rate-limiting (`M_LIMIT_EXCEEDED`) by caching tokens in `/tmp`.
 - **Structured Event Transport**: Pure transport layer for posting arbitrary JSON content (supporting Solti Event Schemas).
-- **Declarative Admin**: Roles for converging homeserver state (users, rooms, config overlays).
+- **Install**: `synapse` role — Synapse from the matrix.org Debian repository on PostgreSQL, behind a reverse proxy, with a verify task.
+- **Declarative Admin**: `matrix_config` converges users and rooms; per-object modules for finer control.
 
 ---
 
@@ -171,13 +174,17 @@ Gather homeserver facts and statistics.
 
 ## Roles
 
-### `synapse_config`
+### `synapse`
 
-Deploy homeserver.yaml overlays and appservice registrations to Synapse.
+Install and configure Synapse (matrix.org Debian packages, PostgreSQL, listening on localhost for
+a reverse proxy) and create the admin account. Secrets come from the caller; the signing key can be
+supplied to rebuild the same server. `tasks_from: verify` checks health, client API, well-known and
+admin login. See [roles/synapse/README.md](roles/synapse/README.md).
 
-### `synapse_user` (Role)
-
-Declarative user account management from inventory.
+```yaml
+- ansible.builtin.include_role:
+    name: jackaltx.solti_matrix_mgr.synapse
+```
 
 ### `hookshot_webhook`
 

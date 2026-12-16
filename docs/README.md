@@ -55,10 +55,9 @@ Common patterns and complete playbook examples:
 
 ## Role Reference
 
-### Configuration Roles
+### Roles
 
-- **synapse_user** - Declarative user account management
-- **synapse_config** - Deploy homeserver.yaml overlays and appservices
+- **synapse** - Install and configure Synapse (matrix.org packages, PostgreSQL), admin account, verify
 - **hookshot_webhook** - Configure matrix-hookshot webhooks
 
 ## Architecture

@@ -1,0 +1,41 @@
+---
+- name: Check the required settings
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['os_family'] == 'Debian'
+      - synapse_server_name | length > 0
+      - synapse_db_password | length > 0
+      - synapse_registration_shared_secret | length > 0
+      - synapse_macaroon_secret_key | length > 0
+      - synapse_form_secret | length > 0
+      - synapse_admin_password | length > 0
+    fail_msg: "synapse: Debian only; server_name, db password, the three secrets and the admin password are required"
+    quiet: true
+  no_log: "{{ synapse_no_log }}"
+
+- name: Install Synapse
+  ansible.builtin.include_tasks: install.yml
+
+- name: Configure Synapse
+  ansible.builtin.include_tasks: configure.yml
+
+- name: Enable and start Synapse
+  ansible.builtin.systemd_service:
+    name: "{{ synapse_service }}"
+    state: started
+    enabled: true
+
+- name: Apply pending restarts before the admin user is created
+  ansible.builtin.meta: flush_handlers
+
+- name: Wait for Synapse to answer
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ synapse_port }}/health"
+    return_content: true
+  register: _synapse_health
+  until: _synapse_health.status == 200
+  retries: 30
+  delay: 2
+
+- name: Admin user
+  ansible.builtin.include_tasks: admin.yml
