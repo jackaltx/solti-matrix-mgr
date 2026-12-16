@@ -1,7 +1,7 @@
 ---
 namespace: jackaltx
 name: solti_matrix_mgr
-version: 1.0.0
+version: 1.1.0
 readme: README.md
 authors:
   - Jack <jack@lavnet.net>
@@ -18,3 +18,28 @@ dependencies:
   community.docker: ">=3.0.0"
   community.hashi_vault: ">=6.0.0"
 repository: https://github.com/jackaltx/solti-matrix-mgr
+# Dev-only files and local junk stay out of the published tarball (1.0.0 shipped tmp/, logs/, .claude/)
+build_ignore:
+  - "*.tar.gz"
+  - "*.retry"
+  - "*.log"
+  - "*.pyc"
+  - "__pycache__"
+  - ".pytest_cache"
+  - ".github"
+  - ".claude"
+  - ".ansible"
+  - "tmp"
+  - "logs"
+  - "extensions"
+  - "inventory/hosts"
+  - "create_symlinks.sh"
+  - "requirements.txt"
+  - "STATUS_*.md"
+  - "CLAUDE.md"
+  - "solti-docs.yml"
+  - ".gitignore"
+  - ".yamllint"
+  - ".ansible-lint"
+  - ".markdownlintrc"
+  - "ansible.cfg"
