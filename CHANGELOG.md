@@ -5,9 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.0.0] - Unreleased
+
+The collection now covers a homeserver's whole life: install (the `synapse` role, moved from
+solti-builder) as well as day-1/2 management through the Admin API.
+
+### Removed (breaking)
+
+- `synapse_config` role (homeserver.yaml overlays; deprecated since 2026-05)
+- `synapse_user` role (deprecated; use the `synapse_user` module or `matrix_config`).
+  `playbooks/site.yml` now loops the `synapse_user` module over `synapse_users` directly
+- molecule scenario `self-contained` (tested `synapse_config` only)
 
 ### Added
+
+- `synapse` role: Synapse from the matrix.org Debian repository on PostgreSQL, localhost listener
+  for a reverse proxy, `homeserver.yaml` 0640, admin account, `tasks/verify.yml`
 
 - synapse_room: `room_version` for state=present (defaults to the server's default)
 

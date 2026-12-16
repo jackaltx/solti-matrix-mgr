@@ -26,36 +26,6 @@ matrix_admin_password: >-
 synapse_validate_certs: true
 
 # =============================================================================
-# SYNAPSE CONFIGURATION OVERLAYS
-# =============================================================================
-
-# These get written to /etc/synapse/conf.d/*.yaml and merged with homeserver.yaml
-synapse_config_overlays:
-  # Federation settings
-  federation:
-    allow_public_rooms_over_federation: false
-    # Whitelist specific servers for federation
-    # federation_domain_whitelist:
-    #   - matrix.org
-    #   - example.com
-
-  # Rate limiting (relaxed for testing)
-  rate_limiting:
-    rc_message:
-      per_second: 1
-      burst_count: 20
-    rc_registration:
-      per_second: 0.1
-      burst_count: 3
-
-  # Registration (closed by default)
-  registration:
-    enable_registration: false
-    enable_registration_without_verification: false
-    # Use registration tokens for controlled signups
-    registration_requires_token: true
-
-# =============================================================================
 # USERS
 # =============================================================================
 
@@ -95,18 +65,6 @@ synapse_users:
     state: present
 
 # =============================================================================
-# APPSERVICES
-# =============================================================================
-
-# Registration files for bridges/bots
-synapse_appservices: []
-# Example:
-#   - name: hookshot
-#     registration_file: "{{ playbook_dir }}/files/appservices/hookshot.yaml"
-#   - name: maubot
-#     registration_file: "{{ playbook_dir }}/files/appservices/maubot.yaml"
-
-# =============================================================================
 # HOOKSHOT WEBHOOKS
 # =============================================================================
 
@@ -132,14 +90,6 @@ hookshot_webhooks:
 # =============================================================================
 # PATHS (adjust for your install method)
 # =============================================================================
-
-# For Proxmox Helper-Script LXC install:
-synapse_config_dir: "/etc/synapse"
-synapse_service_name: "matrix-synapse"
-
-# For spantaleev Docker playbook:
-# synapse_config_dir: "/matrix/synapse/config"
-# synapse_service_name: "matrix-synapse"  # Or use Docker
 
 # Hookshot paths
 hookshot_config_dir: "/matrix/hookshot"  # Docker

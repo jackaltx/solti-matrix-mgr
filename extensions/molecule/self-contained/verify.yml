@@ -1,7 +1,0 @@
----
-- name: Verify
-  hosts: all
-  tasks:
-    - name: Dummy verify
-      ansible.builtin.debug:
-        msg: "Verification complete in converge.yml"

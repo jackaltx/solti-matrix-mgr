@@ -11,7 +11,6 @@ This directory contains Molecule test scenarios for the `solti_matrix_mgr` colle
 | **user-mgmt** | Local Matrix | Test `synapse_user` with user_type, `synapse_user_info`, and `synapse_room_info` | `molecule test -s user-mgmt` |
 | **e2e** | GitHub Actions | Module primitives integration test with Synapse in Docker | CI only |
 | **apply-config** | GitHub Actions | Declarative workflow test (inventory → converge) | CI only |
-| **self-contained** | Local (mocked) | Test configuration generation without live server | `molecule test -s self-contained` |
 
 ## Scenario Details
 
@@ -142,19 +141,6 @@ export MATRIX_BOT_SOLTI_LOGGER_PASSWORD="password"
 
 **Why:** Tests the production DevOps pipeline used in mylab, not just individual modules
 
-### self-contained
-
-**Location:** Local development
-**Target:** None (mocked/dry-run)
-**Tests:**
-- Configuration file generation
-- Template rendering
-- No actual Matrix server required
-
-**Use Case:** Test configuration logic without deploying to live server
-
-**Artifacts:** Test config files in `~/.ansible/tmp/molecule.*/synapse_test/etc/`
-
 ## Running Tests
 
 ### Local Scenarios
@@ -165,9 +151,6 @@ molecule test
 
 # Jack1 scenario (synapse_room/user)
 molecule test -s jack1
-
-# Self-contained (config generation)
-molecule test -s self-contained
 
 # Run without cleanup (for debugging)
 molecule converge -s default
@@ -216,5 +199,4 @@ Artifacts are **automatically cleaned up** after test completion (unless using `
 
 - **default** and **jack1** require live Matrix credentials
 - **e2e** runs only in GitHub Actions with Docker
-- **self-contained** can run without any external dependencies
 - All scenarios use `molecule_ephemeral_directory` for artifacts (no repo pollution)

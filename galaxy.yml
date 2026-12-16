@@ -1,11 +1,11 @@
 ---
 namespace: jackaltx
 name: solti_matrix_mgr
-version: 1.1.0
+version: 2.0.0
 readme: README.md
 authors:
   - Jack <jack@lavnet.net>
-description: Ansible collection for managing Matrix homeservers (Synapse/Conduit) via Admin API
+description: Matrix Synapse homeservers end to end — install role (Debian, PostgreSQL) plus Admin API modules for users, rooms and events
 license_file: LICENSE
 tags:
   - matrix

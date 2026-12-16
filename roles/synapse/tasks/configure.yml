@@ -12,7 +12,7 @@
 - name: Write conf.d/server_name.yaml and report_stats.yaml
   ansible.builtin.copy:
     dest: "{{ synapse_config_dir }}/conf.d/{{ item.file }}"
-    content: "# Managed by Ansible (solti-builder synapse)\n{{ item.line }}\n"
+    content: "# Managed by Ansible (solti_matrix_mgr synapse)\n{{ item.line }}\n"
     owner: root
     group: root
     mode: "0644"
