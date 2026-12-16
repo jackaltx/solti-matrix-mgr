@@ -14,24 +14,48 @@ module: matrix_config
 short_description: Declarative Matrix configuration (users + rooms)
 version_added: "0.2.0"
 description:
-    - Manage Matrix users and rooms declaratively
-    - Query first, create/update only what's needed (idempotent)
+    - Manage Matrix users and rooms declaratively on a Synapse homeserver
+    - Query first, create/update only what's needed (idempotent; a rerun reports changed=false)
     - Never deletes resources (additive only)
     - Verifies only resources in the provided config
+    - Supports check mode (reads only; reports what would change)
 options:
     homeserver_url:
         description: URL of the Matrix homeserver
         required: true
         type: str
     access_token:
-        description: Admin access token for authentication
-        required: true
+        description:
+            - Admin access token. Give this, or C(admin_user) + C(admin_password).
+        type: str
+        no_log: true
+    admin_user:
+        description:
+            - Admin localpart or full user ID. With C(admin_password), the module logs in
+              once and logs out at the end (no token or device left behind).
+            - Each call is one admin login. Synapse limits logins per account
+              (C(rc_login.account), default burst 3); a playbook that calls this module
+              several times should log in once and pass C(access_token) instead.
+        type: str
+    admin_password:
+        description: Password for C(admin_user)
         type: str
         no_log: true
     domain:
-        description: Matrix domain (e.g., example.com)
+        description: Matrix domain (e.g., example.com); appended to IDs given without one
         required: true
         type: str
+    generate_tokens:
+        description:
+            - Which users with a password get an access token in the C(tokens) result
+              (each token is a password login, i.e. a new device).
+            - C(created) — only users created by this run (default).
+            - C(always) — every user with a password, every run (the pre-1.1 behaviour;
+              creates a device per user per run and can hit Synapse's login rate limit).
+            - C(never) — no logins.
+        type: str
+        choices: [created, always, never]
+        default: created
     users:
         description: List of users to ensure exist
         type: list
@@ -39,7 +63,7 @@ options:
         default: []
         suboptions:
             user_id:
-                description: User ID without domain (e.g., "@admin")
+                description: Localpart ("@alice" or "alice") or full ID ("@alice:example.com"); must be local
                 required: true
                 type: str
             displayname:
@@ -53,8 +77,11 @@ options:
                 description: Admin privileges
                 type: bool
                 default: false
+            user_type:
+                description: Synapse user type (e.g. C(bot))
+                type: str
             ratelimit_override:
-                description: Rate limit override
+                description: Rate limit override (C(messages_per_second), C(burst_count)); reconciled every run
                 type: dict
     rooms:
         description: List of rooms to ensure exist
@@ -77,11 +104,16 @@ options:
                 type: bool
                 default: false
             members:
-                description: Room members to invite
+                description:
+                    - Room members (dicts with C(user_id) and optional C(power_level)).
+                    - Local users are force-joined via the Synapse admin API; users on other
+                      servers get an invite (counted as present once invited).
+                    - Room creators are skipped for power levels on room versions where they
+                      already hold full power (v12+).
                 type: list
                 elements: dict
             retention:
-                description: Message retention policy (auto-delete old messages)
+                description: Message retention policy (auto-delete old messages); applied on creation
                 type: dict
                 suboptions:
                     max_lifetime_days:
@@ -95,7 +127,7 @@ options:
             Members automatically added to every room (e.g. admin accounts, operators).
             Merged with each room's own members list; per-room entries win on conflict.
             The token owner is never re-invited (they auto-join as creator) but their
-            power level is still applied.
+            power level is still applied where the room version allows it.
         type: list
         elements: dict
         default: []
@@ -116,26 +148,30 @@ author:
 '''
 
 EXAMPLES = r'''
-- name: Apply Matrix configuration
+- name: Apply Matrix configuration (module logs in and out itself)
   jackaltx.solti_matrix_mgr.matrix_config:
-    homeserver_url: "https://matrix.example.com"
-    access_token: "{{ admin_token }}"
+    homeserver_url: "http://127.0.0.1:8008"
+    admin_user: admin
+    admin_password: "{{ admin_pass }}"
     domain: "example.com"
     users:
-      - user_id: "@admin"
-        displayname: "Admin"
-        password: "{{ admin_pass }}"
-        admin: true
       - user_id: "@alice"
-        displayname: "Jackal"
-        password: "{{ jackal_pass }}"
+        displayname: "Alice"
+        password: "{{ alice_pass }}"
+      - user_id: "@bot"
+        displayname: "Bot"
+        password: "{{ bot_pass }}"
+        user_type: bot
+        ratelimit_override: { messages_per_second: 0, burst_count: 0 }
     rooms:
       - alias: "team"
         name: "Team Chat"
-        encrypted: true
         members:
+          - user_id: "@admin"
+            power_level: 100
           - user_id: "@alice"
             power_level: 100
+          - user_id: "@bob:other.example.org"   # remote: invited
   register: result
 
 - debug:
@@ -166,6 +202,10 @@ rooms:
         - alias: "#team:example.com"
           action: created
           members_invited: ["@alice"]
+tokens:
+    description: Access tokens by full user ID (see C(generate_tokens))
+    type: dict
+    returned: always
 summary:
     description: Summary of changes
     type: dict
@@ -186,525 +226,364 @@ try:
 except ImportError:
     from urllib import quote
 
+# Room versions where the creator is an ordinary power-levels user. Anything else
+# (v12+, MSC4289 "privileged creators") gives creators infinite power and rejects
+# them in m.room.power_levels content.users.
+CLASSIC_ROOM_VERSIONS = {str(v) for v in range(1, 12)}
 
-def query_user(module, homeserver_url, access_token, user_id):
-    """Query if user exists and get properties"""
-    url = f"{homeserver_url}/_synapse/admin/v2/users/{user_id}"
-    headers = {"Authorization": f"Bearer {access_token}"}
 
-    resp, info = fetch_url(module, url, headers=headers, method="GET")
+class Api(object):
+    """Thin HTTP helper bound to one homeserver and token."""
 
-    if info['status'] == 200:
-        return json.loads(resp.read())
-    elif info['status'] == 404:
+    def __init__(self, module, homeserver_url, access_token=None):
+        self.module = module
+        self.base = homeserver_url.rstrip('/')
+        self.token = access_token
+
+    def call(self, method, path, body=None, token=True):
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = "Bearer %s" % self.token
+        data = json.dumps(body) if body is not None else None
+        resp, info = fetch_url(self.module, self.base + path, headers=headers,
+                               method=method, data=data)
+        payload = None
+        raw = resp.read() if resp else info.get('body')
+        if raw:
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                payload = None
+        return info['status'], payload
+
+    def need(self, method, path, body=None, ok=(200,), what=None):
+        """Call and fail the module unless the status is in ok."""
+        status, payload = self.call(method, path, body)
+        if status not in ok:
+            self.module.fail_json(msg="%s failed: HTTP %s %s" % (
+                what or "%s %s" % (method, path), status, payload))
+        return payload
+
+
+def q(value):
+    return quote(value, safe='')
+
+
+def full_id(user_id, domain):
+    """'@alice' / 'alice' / '@alice:example.com' -> '@alice:example.com'"""
+    if not user_id.startswith('@'):
+        user_id = '@' + user_id
+    if ':' not in user_id:
+        user_id = '%s:%s' % (user_id, domain)
+    return user_id
+
+
+def short_id(user_id):
+    return user_id.split(':')[0]
+
+
+# --- users -----------------------------------------------------------------
+
+def query_user(api, user_id):
+    status, payload = api.call("GET", "/_synapse/admin/v2/users/%s" % q(user_id))
+    if status == 200:
+        return payload
+    if status == 404:
         return None
-    else:
-        module.fail_json(msg=f"Failed to query user {user_id}: {info}")
+    api.module.fail_json(msg="Failed to query user %s: HTTP %s %s" % (user_id, status, payload))
 
 
-def create_user(module, homeserver_url, access_token, user_id, user_config):
-    """Create a new user"""
-    url = f"{homeserver_url}/_synapse/admin/v2/users/{user_id}"
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json"
+def ensure_ratelimit(api, user_id, ratelimit):
+    """Set the override if it differs. Returns True if changed (or would change)."""
+    current = api.need("GET", "/_synapse/admin/v1/users/%s/override_ratelimit" % q(user_id),
+                       what="Read ratelimit of %s" % user_id) or {}
+    desired = {
+        "messages_per_second": ratelimit.get('messages_per_second', 0),
+        "burst_count": ratelimit.get('burst_count', 0),
     }
-
-    body = {
-        "displayname": user_config.get('displayname', ''),
-        "admin": user_config.get('admin', False),
-    }
-
-    if user_config.get('password'):
-        body['password'] = user_config['password']
-
-    if user_config.get('user_type'):
-        body['user_type'] = user_config['user_type']
-    elif user_config.get('ratelimit_override'):
-        body['user_type'] = None  # Required for ratelimit override
-
-    resp, info = fetch_url(
-        module, url, headers=headers, method="PUT",
-        data=json.dumps(body)
-    )
-
-    if info['status'] not in [200, 201]:
-        module.fail_json(msg=f"Failed to create user {user_id}: {info}")
-
-    # Set rate limit override if specified
-    if user_config.get('ratelimit_override'):
-        set_ratelimit(module, homeserver_url, access_token, user_id, user_config['ratelimit_override'])
-
+    if all(current.get(k) == v for k, v in desired.items()):
+        return False
+    if not api.module.check_mode:
+        api.need("POST", "/_synapse/admin/v1/users/%s/override_ratelimit" % q(user_id), desired,
+                 what="Set ratelimit of %s" % user_id)
     return True
 
 
-def update_user(module, homeserver_url, access_token, user_id, user_config, current):
-    """Update existing user properties (NOT password)"""
-    url = f"{homeserver_url}/_synapse/admin/v2/users/{user_id}"
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json"
-    }
+def ensure_user(api, domain, user_config):
+    """Ensure user exists and matches config."""
+    user_id = full_id(user_config['user_id'], domain)
+    if not user_id.endswith(':' + domain):
+        api.module.fail_json(msg="users: %s is not on %s (only local users can be managed)" % (user_id, domain))
 
-    body = {}
-    changed_fields = []
-
-    if user_config.get('displayname') and user_config['displayname'] != current.get('displayname'):
-        body['displayname'] = user_config['displayname']
-        changed_fields.append('displayname')
-
-    if user_config.get('admin', False) != current.get('admin', False):
-        body['admin'] = user_config['admin']
-        changed_fields.append('admin')
-
-    if user_config.get('user_type') and user_config['user_type'] != current.get('user_type'):
-        body['user_type'] = user_config['user_type']
-        changed_fields.append('user_type')
-
-    if body:
-        resp, info = fetch_url(
-            module, url, headers=headers, method="PUT",
-            data=json.dumps(body)
-        )
-        if info['status'] not in [200, 201]:
-            module.fail_json(msg=f"Failed to update user {user_id}: {info}")
-
-    return changed_fields
-
-
-def set_ratelimit(module, homeserver_url, access_token, user_id, ratelimit):
-    """Set rate limit override for user"""
-    url = f"{homeserver_url}/_synapse/admin/v1/users/{user_id}/override_ratelimit"
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json"
-    }
-
-    body = {
-        "messages_per_second": ratelimit.get('messages_per_second', 0),
-        "burst_count": ratelimit.get('burst_count', 0)
-    }
-
-    resp, info = fetch_url(
-        module, url, headers=headers, method="POST",
-        data=json.dumps(body)
-    )
-
-    if info['status'] not in [200, 201]:
-        module.fail_json(msg=f"Failed to set ratelimit for {user_id}: {info}")
-
-
-def ensure_user(module, homeserver_url, access_token, domain, user_config):
-    """Ensure user exists and matches config"""
-    user_id_short = user_config['user_id']
-    if not user_id_short.startswith('@'):
-        user_id_short = f"@{user_id_short}"
-
-    user_id = f"{user_id_short}:{domain}"
-
-    # Query current state
-    current = query_user(module, homeserver_url, access_token, user_id)
+    current = query_user(api, user_id)
 
     if current is None:
-        # User doesn't exist - create
-        create_user(module, homeserver_url, access_token, user_id, user_config)
+        body = {
+            "displayname": user_config.get('displayname', ''),
+            "admin": user_config.get('admin', False),
+        }
+        if user_config.get('password'):
+            body['password'] = user_config['password']
+        if user_config.get('user_type'):
+            body['user_type'] = user_config['user_type']
+        if not api.module.check_mode:
+            api.need("PUT", "/_synapse/admin/v2/users/%s" % q(user_id), body, ok=(200, 201),
+                     what="Create user %s" % user_id)
+            if user_config.get('ratelimit_override'):
+                ensure_ratelimit(api, user_id, user_config['ratelimit_override'])
         return {'user': user_id, 'action': 'created', 'changed': True}
 
-    # User exists - check for updates
-    changed_fields = update_user(module, homeserver_url, access_token, user_id, user_config, current)
+    body = {}
+    if user_config.get('displayname') and user_config['displayname'] != current.get('displayname'):
+        body['displayname'] = user_config['displayname']
+    if bool(user_config.get('admin', False)) != bool(current.get('admin', False)):
+        body['admin'] = bool(user_config.get('admin', False))
+    if user_config.get('user_type') and user_config['user_type'] != current.get('user_type'):
+        body['user_type'] = user_config['user_type']
+    changed_fields = list(body.keys())
+
+    if body and not api.module.check_mode:
+        api.need("PUT", "/_synapse/admin/v2/users/%s" % q(user_id), body, ok=(200, 201),
+                 what="Update user %s" % user_id)
+
+    if user_config.get('ratelimit_override') and \
+            ensure_ratelimit(api, user_id, user_config['ratelimit_override']):
+        changed_fields.append('ratelimit_override')
 
     if changed_fields:
         return {'user': user_id, 'action': 'updated', 'fields': changed_fields, 'changed': True}
-
     return {'user': user_id, 'action': 'unchanged', 'changed': False}
 
 
-def generate_user_token(module, homeserver_url, user_id, password):
-    """
-    Generate access token for user via password login
-    Returns token string or None if login fails
-    """
-    url = f"{homeserver_url}/_matrix/client/v3/login"
-    headers = {"Content-Type": "application/json"}
-
-    body = {
+def password_login(api, user_id, password):
+    """Return an access token, or None if the login fails."""
+    status, payload = api.call("POST", "/_matrix/client/v3/login", {
         "type": "m.login.password",
-        "identifier": {
-            "type": "m.id.user",
-            "user": user_id
-        },
-        "password": password
-    }
-
-    resp, info = fetch_url(
-        module, url, headers=headers, method="POST",
-        data=json.dumps(body)
-    )
-
-    if info['status'] not in [200, 201]:
-        # Login failed - don't fail the module, just return None
-        return None
-
-    try:
-        response_body = resp.read()
-        data = json.loads(response_body)
-        return data.get('access_token')
-    except (ValueError, KeyError):
-        return None
-
-
-def get_caller_user_id(module, homeserver_url, access_token):
-    """Return the user_id the access_token belongs to (via whoami)."""
-    url = f"{homeserver_url}/_matrix/client/v3/account/whoami"
-    headers = {"Authorization": f"Bearer {access_token}"}
-    resp, info = fetch_url(module, url, headers=headers, method="GET")
-    if info['status'] == 200:
-        return json.loads(resp.read()).get('user_id')
+        "identifier": {"type": "m.id.user", "user": user_id},
+        "password": password,
+    }, token=False)
+    if status == 200 and payload:
+        return payload.get('access_token')
     return None
 
 
-def query_room(module, homeserver_url, access_token, room_alias):
-    """Query if room exists"""
-    # URL encode the room alias
-    encoded_alias = quote(room_alias, safe='')
-    url = f"{homeserver_url}/_matrix/client/v3/directory/room/{encoded_alias}"
-    headers = {"Authorization": f"Bearer {access_token}"}
+# --- rooms -----------------------------------------------------------------
 
-    resp, info = fetch_url(module, url, headers=headers, method="GET")
-
-    if info['status'] == 200:
-        data = json.loads(resp.read())
-        return data.get('room_id')
-    elif info['status'] == 404:
+def query_room(api, room_alias):
+    status, payload = api.call("GET", "/_matrix/client/v3/directory/room/%s" % q(room_alias))
+    if status == 200:
+        return payload.get('room_id')
+    if status == 404:
         return None
-    else:
-        return None  # Graceful degradation
+    api.module.fail_json(msg="Failed to resolve %s: HTTP %s %s" % (room_alias, status, payload))
 
 
-def create_room(module, homeserver_url, access_token, domain, room_config):
-    """Create a new room"""
-    url = f"{homeserver_url}/_matrix/client/v3/createRoom"
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json"
-    }
-
-    alias_short = room_config['alias']
-    if alias_short.startswith('#'):
-        alias_short = alias_short[1:]
-
+def create_room(api, room_config):
+    alias_short = room_config['alias'].lstrip('#')
     body = {
         "room_alias_name": alias_short,
         "name": room_config.get('name', alias_short),
         "preset": "private_chat",
         "visibility": "private",
+        # State changes require level 100 (bureaucrats only); anyone can send messages.
+        "power_level_content_override": {
+            'state_default': room_config.get('state_default', 100),
+            'events_default': 0,
+        },
     }
-
     if room_config.get('topic'):
         body['topic'] = room_config['topic']
-
     if room_config.get('encrypted', False):
         body['initial_state'] = [{
             "type": "m.room.encryption",
             "state_key": "",
-            "content": {"algorithm": "m.megolm.v1.aes-sha2"}
+            "content": {"algorithm": "m.megolm.v1.aes-sha2"},
         }]
+    payload = api.need("POST", "/_matrix/client/v3/createRoom", body, ok=(200,),
+                       what="Create room #%s" % alias_short)
+    return payload['room_id']
 
-    # Power level structure: state changes require level 100 (bureaucrats only),
-    # anyone can send messages. Configurable per-room via state_default.
-    body['power_level_content_override'] = {
-        'state_default': room_config.get('state_default', 100),
-        'events_default': 0,
+
+def room_state(api, room_id):
+    """Full room state via the admin API (works whether or not the caller is in the room)."""
+    payload = api.need("GET", "/_synapse/admin/v1/rooms/%s/state" % q(room_id),
+                       what="Read state of %s" % room_id)
+    return payload.get('state', [])
+
+
+def state_event(state, event_type, state_key=''):
+    for ev in state:
+        if ev.get('type') == event_type and ev.get('state_key', '') == state_key:
+            return ev
+    return None
+
+
+def present_members(state):
+    """Users joined or invited, from room state."""
+    return {
+        ev['state_key'] for ev in state
+        if ev.get('type') == 'm.room.member'
+        and ev.get('content', {}).get('membership') in ('join', 'invite')
     }
 
-    resp, info = fetch_url(
-        module, url, headers=headers, method="POST",
-        data=json.dumps(body)
-    )
 
-    if info['status'] not in [200, 201]:
-        return None
-
-    data = json.loads(resp.read())
-    return data.get('room_id')
-
-
-def invite_to_room(module, homeserver_url, access_token, room_id, user_id):
-    """Force-join user to room via Synapse Admin API. Returns status code.
-
-    Uses admin force-join rather than client invite so the user lands in
-    'joined' state immediately — no bot auto-accept required.
-    """
-    url = f"{homeserver_url}/_synapse/admin/v1/join/{room_id}"
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json"
-    }
-
-    body = {"user_id": user_id}
-
-    resp, info = fetch_url(
-        module, url, headers=headers, method="POST",
-        data=json.dumps(body)
-    )
-
-    # 200 = joined, 403 = forbidden, 429 = rate limit
-    return info['status']
+def privileged_creators(state):
+    """Creators that must not appear in power_levels.users (room v12+); else empty."""
+    create = state_event(state, 'm.room.create')
+    if not create:
+        return set()
+    content = create.get('content', {})
+    if str(content.get('room_version', '1')) in CLASSIC_ROOM_VERSIONS:
+        return set()
+    return {create.get('sender')} | set(content.get('additional_creators', []))
 
 
-def get_power_levels(module, homeserver_url, access_token, room_id):
-    """Get current m.room.power_levels state event content."""
-    url = f"{homeserver_url}/_matrix/client/v3/rooms/{room_id}/state/m.room.power_levels"
-    headers = {"Authorization": f"Bearer {access_token}"}
+def add_member(api, room_id, user_id, domain):
+    """Local user: admin force-join (Synapse invites first for invite-only rooms).
+    Remote user: client invite from the caller. Returns 'joined' or 'invited'."""
+    if api.module.check_mode:
+        return 'joined' if user_id.endswith(':' + domain) else 'invited'
+    if user_id.endswith(':' + domain):
+        api.need("POST", "/_synapse/admin/v1/join/%s" % q(room_id), {"user_id": user_id},
+                 what="Join %s to %s" % (user_id, room_id))
+        return 'joined'
+    api.need("POST", "/_matrix/client/v3/rooms/%s/invite" % q(room_id), {"user_id": user_id},
+             what="Invite %s to %s" % (user_id, room_id))
+    return 'invited'
 
-    resp, info = fetch_url(module, url, headers=headers, method="GET")
 
-    if info['status'] == 200:
-        return json.loads(resp.read())
-    return {}
+def ensure_power_levels(api, room_id, state, members, domain, caller_user_id):
+    """Merge declared power levels into m.room.power_levels. Returns True if changed."""
+    skip = privileged_creators(state)
+    if caller_user_id and not skip:
+        # Classic rooms: leave the caller's own level alone (pre-1.1 behaviour)
+        skip = {caller_user_id}
 
-
-def set_power_levels(module, homeserver_url, access_token, room_id, members, domain, caller_user_id=None):
-    """Apply declared power_level values from members list to the room.
-
-    Merges into the existing m.room.power_levels state event — levels for users
-    not in the config are preserved unchanged. Returns True if the state event
-    was updated, False if nothing needed changing.
-
-    Synapse rejects the state event if the sender appears in content.users, so
-    caller_user_id is excluded from the update (their level is managed by Synapse).
-    """
-    # Collect only members that have an explicit power_level declared
     desired = {}
     for member in members:
         if 'power_level' not in member:
             continue
-        user_id_short = member['user_id']
-        if not user_id_short.startswith('@'):
-            user_id_short = f"@{user_id_short}"
-        full_uid = f"{user_id_short}:{domain}"
-        if caller_user_id and full_uid == caller_user_id:
-            continue  # Synapse forbids the sender appearing in content.users
-        desired[full_uid] = member['power_level']
-
+        uid = full_id(member['user_id'], domain)
+        if uid in skip:
+            continue
+        desired[uid] = member['power_level']
     if not desired:
         return False
 
-    current = get_power_levels(module, homeserver_url, access_token, room_id)
+    current_ev = state_event(state, 'm.room.power_levels')
+    if current_ev is None:
+        api.module.fail_json(msg="Room %s has no m.room.power_levels event" % room_id)
+    current = current_ev.get('content', {})
     current_users = current.get('users', {})
 
-    # Check whether any level actually differs
-    needs_update = any(current_users.get(uid) != level for uid, level in desired.items())
-    if not needs_update:
+    if all(current_users.get(uid) == level for uid, level in desired.items()):
         return False
 
-    # Merge desired into a copy of the full current state event
-    new_state = dict(current)
-    new_state['users'] = {**current_users, **desired}
-
-    url = f"{homeserver_url}/_matrix/client/v3/rooms/{room_id}/state/m.room.power_levels"
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json"
-    }
-
-    resp, info = fetch_url(
-        module, url, headers=headers, method="PUT",
-        data=json.dumps(new_state)
-    )
-
-    if info['status'] not in [200, 201]:
-        module.fail_json(msg=f"Failed to set power levels for room {room_id}: {info}")
-
+    if not api.module.check_mode:
+        new_state = dict(current)
+        new_state['users'] = dict(current_users, **desired)
+        api.need("PUT", "/_matrix/client/v3/rooms/%s/state/m.room.power_levels" % q(room_id),
+                 new_state, what="Set power levels in %s" % room_id)
     return True
 
 
-def set_retention_policy(module, homeserver_url, access_token, room_id, retention):
-    """Set m.room.retention state event for auto-expiry of messages"""
-    if not retention:
-        return False
-
-    # Build retention content (convert days to milliseconds)
+def set_retention_policy(api, room_id, retention):
     content = {}
-
-    if 'max_lifetime_days' in retention:
+    if 'max_lifetime_days' in (retention or {}):
         content['max_lifetime'] = retention['max_lifetime_days'] * 86400000
-
-    if 'min_lifetime_days' in retention:
+    if 'min_lifetime_days' in (retention or {}):
         content['min_lifetime'] = retention['min_lifetime_days'] * 86400000
-
     if not content:
         return False
-
-    # Set the retention state event
-    url = f"{homeserver_url}/_matrix/client/v3/rooms/{room_id}/state/m.room.retention"
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json"
-    }
-
-    resp, info = fetch_url(
-        module, url, headers=headers, method="PUT",
-        data=json.dumps(content)
-    )
-
-    if info['status'] not in [200, 201]:
-        module.fail_json(msg=f"Failed to set retention for room {room_id}: {info}")
-
+    if not api.module.check_mode:
+        api.need("PUT", "/_matrix/client/v3/rooms/%s/state/m.room.retention" % q(room_id),
+                 content, what="Set retention in %s" % room_id)
     return True
 
 
-def get_room_members(module, homeserver_url, access_token, room_id):
-    """Get list of room members (both joined and invited)"""
-    members = []
+def ensure_room(api, domain, room_config, caller_user_id):
+    room_alias = "#%s:%s" % (room_config['alias'].lstrip('#'), domain)
+    desired_members = []
+    for member in room_config.get('members', []):
+        uid = full_id(member['user_id'], domain)
+        if uid not in desired_members:
+            desired_members.append(uid)
 
-    # Get joined members
-    url = f"{homeserver_url}/_matrix/client/v3/rooms/{room_id}/joined_members"
-    headers = {"Authorization": f"Bearer {access_token}"}
-    resp, info = fetch_url(module, url, headers=headers, method="GET")
-
-    if info['status'] == 200:
-        data = json.loads(resp.read())
-        members.extend(list(data.get('joined', {}).keys()))
-
-    # Also check for invited members via room state
-    # Get m.room.member events to see invites
-    url2 = f"{homeserver_url}/_matrix/client/v3/rooms/{room_id}/state"
-    resp2, info2 = fetch_url(module, url2, headers=headers, method="GET")
-
-    if info2['status'] == 200:
-        data2 = json.loads(resp2.read())
-        # Look for m.room.member events with membership=invite
-        for event in data2:
-            if event.get('type') == 'm.room.member':
-                if event.get('content', {}).get('membership') == 'invite':
-                    # state_key is the user_id for member events
-                    invited_user = event.get('state_key')
-                    if invited_user and invited_user not in members:
-                        members.append(invited_user)
-
-    return members
-
-
-def ensure_room(module, homeserver_url, access_token, domain, room_config, caller_user_id=None):
-    """Ensure room exists and has correct members"""
-    alias_short = room_config['alias']
-    if not alias_short.startswith('#'):
-        alias_short = f"#{alias_short}"
-
-    room_alias = f"{alias_short}:{domain}"
-
-    # Query current state
-    room_id = query_room(module, homeserver_url, access_token, room_alias)
+    room_id = query_room(api, room_alias)
 
     if room_id is None:
-        # Room doesn't exist - create
-        room_id = create_room(module, homeserver_url, access_token, domain, room_config)
-
-        if not room_id:
-            return {'alias': room_alias, 'action': 'failed', 'changed': False}
-
-        # Set retention policy if configured
-        retention_set = False
-        if 'retention' in room_config:
-            retention_set = set_retention_policy(
-                module, homeserver_url, access_token, room_id, room_config['retention']
-            )
-
-        # Invite members — skip the token owner (already joined as room creator)
+        if api.module.check_mode:
+            return {'alias': room_alias, 'action': 'created', 'changed': True,
+                    'members_invited': [short_id(u) for u in desired_members]}
+        room_id = create_room(api, room_config)
+        retention_set = set_retention_policy(api, room_id, room_config.get('retention'))
         members_invited = []
-        for member in room_config.get('members', []):
-            user_id_short = member['user_id']
-            if not user_id_short.startswith('@'):
-                user_id_short = f"@{user_id_short}"
-            user_id = f"{user_id_short}:{domain}"
-
-            if caller_user_id and user_id == caller_user_id:
-                members_invited.append(user_id_short)  # count as handled
-                continue
-
-            status = invite_to_room(module, homeserver_url, access_token, room_id, user_id)
-            # 200=invited, 403=already in room, 429=rate limit - all acceptable
-            if status in [200, 403, 429]:
-                members_invited.append(user_id_short)
-
-        # Apply declared power levels (must happen after invites so users exist in room)
-        power_levels_set = set_power_levels(
-            module, homeserver_url, access_token, room_id,
-            room_config.get('members', []), domain, caller_user_id
-        )
-
-        result = {
-            'alias': room_alias,
-            'action': 'created',
-            'members_invited': members_invited,
-            'changed': True
-        }
+        for uid in desired_members:
+            if uid != caller_user_id:           # the creator is already joined
+                add_member(api, room_id, uid, domain)
+            members_invited.append(short_id(uid))
+        # Power levels after joins, from fresh state
+        state = room_state(api, room_id)
+        power_levels_set = ensure_power_levels(api, room_id, state, room_config.get('members', []),
+                                               domain, caller_user_id)
+        result = {'alias': room_alias, 'room_id': room_id, 'action': 'created',
+                  'members_invited': members_invited, 'changed': True}
         if retention_set:
             result['retention_set'] = True
         if power_levels_set:
             result['power_levels_set'] = True
-
         return result
 
-    # Room exists - check members
-    current_members = get_room_members(module, homeserver_url, access_token, room_id)
-    desired_members = []
-
-    for member in room_config.get('members', []):
-        user_id_short = member['user_id']
-        if not user_id_short.startswith('@'):
-            user_id_short = f"@{user_id_short}"
-        desired_members.append(f"{user_id_short}:{domain}")
-
-    missing_members = set(desired_members) - set(current_members)
-
-    # Debug: track what we found
-    debug_info = {
-        'current_members': current_members,
-        'desired_members': desired_members,
-        'missing_members': list(missing_members)
-    }
+    state = room_state(api, room_id)
+    current_members = present_members(state)
+    missing = [uid for uid in desired_members if uid not in current_members]
 
     members_added = []
-    if missing_members:
-        for user_id in missing_members:
-            status = invite_to_room(module, homeserver_url, access_token, room_id, user_id)
-            if status == 200:
-                members_added.append(user_id.split(':')[0])
+    for uid in missing:
+        add_member(api, room_id, uid, domain)
+        members_added.append(short_id(uid))
 
-    # Apply declared power levels regardless of whether members changed
-    power_levels_changed = set_power_levels(
-        module, homeserver_url, access_token, room_id,
-        room_config.get('members', []), domain, caller_user_id
-    )
+    if members_added and not api.module.check_mode:
+        state = room_state(api, room_id)
+    power_levels_changed = ensure_power_levels(api, room_id, state, room_config.get('members', []),
+                                               domain, caller_user_id)
 
+    debug_info = {
+        'current_members': sorted(current_members),
+        'desired_members': desired_members,
+        'missing_members': missing,
+    }
     if members_added or power_levels_changed:
-        result = {
-            'alias': room_alias,
-            'action': 'updated',
-            'debug': debug_info,
-            'changed': True
-        }
+        result = {'alias': room_alias, 'room_id': room_id, 'action': 'updated',
+                  'debug': debug_info, 'changed': True}
         if members_added:
             result['members_added'] = members_added
         if power_levels_changed:
             result['power_levels_set'] = True
         return result
 
-    return {
-        'alias': room_alias,
-        'action': 'unchanged',
-        'debug': debug_info if 'debug_info' in locals() else {},
-        'changed': False
-    }
+    return {'alias': room_alias, 'room_id': room_id, 'action': 'unchanged',
+            'debug': debug_info, 'changed': False}
 
+
+def merge_members(default_members, room_members, domain):
+    """default_members + room members, keyed by full user ID; room entries win."""
+    merged = {}
+    for m in list(default_members) + list(room_members or []):
+        merged[full_id(m['user_id'], domain)] = m
+    return list(merged.values())
+
+
+# --- main ------------------------------------------------------------------
 
 def run_module():
     module_args = dict(
         homeserver_url=dict(type='str', required=True),
-        access_token=dict(type='str', required=True, no_log=True),
+        access_token=dict(type='str', no_log=True),
+        admin_user=dict(type='str'),
+        admin_password=dict(type='str', no_log=True),
         domain=dict(type='str', required=True),
+        generate_tokens=dict(type='str', default='created', choices=['created', 'always', 'never']),
         users=dict(type='list', elements='dict', default=[]),
         rooms=dict(type='list', elements='dict', default=[]),
         default_members=dict(type='list', elements='dict', default=[]),
@@ -713,78 +592,79 @@ def run_module():
 
     module = AnsibleModule(
         argument_spec=module_args,
-        supports_check_mode=True
+        supports_check_mode=True,
+        required_one_of=[('access_token', 'admin_user')],
+        mutually_exclusive=[('access_token', 'admin_user')],
+        required_together=[('admin_user', 'admin_password')],
     )
 
-    homeserver_url = module.params['homeserver_url']
-    access_token = module.params['access_token']
-    domain = module.params['domain']
-    users_config = module.params['users']
-    rooms_config = module.params['rooms']
-    default_members = module.params['default_members']
+    p = module.params
+    domain = p['domain']
+    api = Api(module, p['homeserver_url'], p['access_token'])
 
+    logged_in = False
+    if p['admin_user']:
+        api.token = password_login(api, full_id(p['admin_user'], domain), p['admin_password'])
+        if not api.token:
+            module.fail_json(msg="Admin login failed for %s" % full_id(p['admin_user'], domain))
+        logged_in = True
+
+    try:
+        result = apply_config(api, domain, p)
+    finally:
+        if logged_in:
+            api.call("POST", "/_matrix/client/v3/logout", {})
+
+    module.exit_json(**result)
+
+
+def apply_config(api, domain, p):
     user_results = []
     room_results = []
-    changed = False
-
-    # Process users
     user_tokens = {}
-    for user_config in users_config:
-        result = ensure_user(module, homeserver_url, access_token, domain, user_config)
+
+    for user_config in p['users']:
+        result = ensure_user(api, domain, user_config)
         user_results.append(result)
-        if result['changed']:
-            changed = True
 
-        # Generate token for users with passwords (bot users typically)
-        if user_config.get('password'):
-            user_id_short = user_config['user_id']
-            if not user_id_short.startswith('@'):
-                user_id_short = f"@{user_id_short}"
-            user_id = f"{user_id_short}:{domain}"
-
-            token = generate_user_token(module, homeserver_url, user_id, user_config['password'])
+        want_token = (
+            user_config.get('password')
+            and not api.module.check_mode
+            and (p['generate_tokens'] == 'always'
+                 or (p['generate_tokens'] == 'created' and result['action'] == 'created'))
+        )
+        if want_token:
+            token = password_login(api, result['user'], user_config['password'])
             if token:
-                user_tokens[user_id] = token
+                user_tokens[result['user']] = token
 
-    # Identify the token owner once — used to skip re-inviting the room creator
-    caller_user_id = get_caller_user_id(module, homeserver_url, access_token)
+    status, whoami = api.call("GET", "/_matrix/client/v3/account/whoami")
+    caller_user_id = whoami.get('user_id') if status == 200 and whoami else None
 
-    # Process rooms
-    for room_config in rooms_config:
-        # Merge default_members into this room's members.
-        # Build a dict keyed by normalised user_id; room-specific entries win.
-        merged = {}
-        for m in default_members:
-            key = m['user_id'] if m['user_id'].startswith('@') else f"@{m['user_id']}"
-            merged[key] = m
-        for m in room_config.get('members', []):
-            key = m['user_id'] if m['user_id'].startswith('@') else f"@{m['user_id']}"
-            merged[key] = m
-        effective_config = dict(room_config)
-        effective_config['members'] = list(merged.values())
+    for room_config in p['rooms']:
+        effective = dict(room_config)
+        effective['members'] = merge_members(p['default_members'], room_config.get('members'), domain)
+        room_results.append(ensure_room(api, domain, effective, caller_user_id))
 
-        result = ensure_room(module, homeserver_url, access_token, domain, effective_config, caller_user_id)
-        room_results.append(result)
-        if result['changed']:
-            changed = True
+    def count(results, action):
+        return len([r for r in results if r['action'] == action])
 
-    # Generate summary
     summary = {
-        'users_created': len([r for r in user_results if r['action'] == 'created']),
-        'users_updated': len([r for r in user_results if r['action'] == 'updated']),
-        'users_unchanged': len([r for r in user_results if r['action'] == 'unchanged']),
-        'rooms_created': len([r for r in room_results if r['action'] == 'created']),
-        'rooms_updated': len([r for r in room_results if r['action'] == 'updated']),
-        'rooms_members_added': len([r for r in room_results if r['action'] == 'updated']),  # compat alias
-        'rooms_unchanged': len([r for r in room_results if r['action'] == 'unchanged']),
+        'users_created': count(user_results, 'created'),
+        'users_updated': count(user_results, 'updated'),
+        'users_unchanged': count(user_results, 'unchanged'),
+        'rooms_created': count(room_results, 'created'),
+        'rooms_updated': count(room_results, 'updated'),
+        'rooms_members_added': count(room_results, 'updated'),  # compat alias
+        'rooms_unchanged': count(room_results, 'unchanged'),
     }
 
-    module.exit_json(
-        changed=changed,
+    return dict(
+        changed=any(r['changed'] for r in user_results + room_results),
         users=user_results,
         rooms=room_results,
         summary=summary,
-        tokens=user_tokens
+        tokens=user_tokens,
     )
 
 
