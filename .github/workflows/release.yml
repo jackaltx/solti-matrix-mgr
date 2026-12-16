@@ -6,7 +6,7 @@
 # Needs repo secret GALAXY_API_TOKEN (galaxy.ansible.com → Preferences → API key).
 name: Release to Galaxy
 
-on:
+"on":
   push:
     tags: ['v*']
 
