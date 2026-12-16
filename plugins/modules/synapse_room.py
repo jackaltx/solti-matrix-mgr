@@ -38,7 +38,18 @@ options:
         choices: ['present', 'absent', 'info', 'members', 'join']
         default: info
     user_id:
-        description: User ID to force-join into the room (used with state=join, requires admin token)
+        description:
+            - With state=join, the user to join. A local user is joined through the Synapse
+              admin API (Synapse invites first for invite-only rooms; the token owner must be
+              in the room with power to invite). Without it, the token owner joins.
+            - Idempotent - a user already in the room reports changed=false.
+        type: str
+    room_version:
+        description:
+            - Room version for state=present. Defaults to the server's default room version.
+            - On v12+ the creator holds full power and must not appear in power-level users,
+              so the creator is removed from C(admins)/C(moderators)/C(power_level_content_override);
+              on older versions the creator is kept at 100 (the override replaces the default users map).
         type: str
     purge:
         description: When state=absent, purge all room history
@@ -73,7 +84,8 @@ options:
         description: >-
             List of user IDs to set as room admins (power level 100).
             These users are automatically added to the invite list.
-            The creating user (access_token owner) is always admin.
+            The creating user (access_token owner) is always admin; listing them is allowed
+            (handled per room version, see C(room_version)).
         type: list
         elements: str
         default: []
@@ -144,6 +156,14 @@ EXAMPLES = r'''
       users_default: 0
       events_default: 10
 
+- name: Force-join a bot into an invite-only room (idempotent)
+  jackaltx.solti_matrix_mgr.synapse_room:
+    homeserver_url: "https://matrix.example.com"
+    access_token: "{{ admin_token }}"
+    room_id: "#solti-deploys:example.com"
+    state: join
+    user_id: "@solti-logger:example.com"
+
 - name: Get room information
   jackaltx.solti_matrix_mgr.synapse_room:
     homeserver_url: "https://matrix.example.com"
@@ -180,6 +200,10 @@ delete_id:
 '''
 
 import json
+try:
+    from urllib.parse import quote
+except ImportError:
+    from urllib import quote
 from ansible.module_utils.basic import AnsibleModule
 from ansible.module_utils.urls import fetch_url
 from ansible_collections.jackaltx.solti_matrix_mgr.plugins.module_utils.matrix_api import (
@@ -230,6 +254,49 @@ def get_whoami(module, homeserver_url, access_token):
     return None
 
 
+CLASSIC_ROOM_VERSIONS = {str(v) for v in range(1, 12)}
+
+
+def default_room_version(module, homeserver_url, access_token):
+    """The server's default room version (client capabilities), or None."""
+    url = f"{homeserver_url}/_matrix/client/v3/capabilities"
+    response, info = fetch_url(module, url, method="GET",
+                               headers={"Authorization": f"Bearer {access_token}"})
+    if info.get('status') == 200 and response:
+        try:
+            caps = json.loads(response.read()).get('capabilities', {})
+            return caps.get('m.room_versions', {}).get('default')
+        except (ValueError, AttributeError):
+            pass
+    return None
+
+
+def fix_creator_power(override, creator, room_version):
+    """Return the override with the creator handled for the room version.
+
+    v12+ (privileged creators): the creator must not be in users (Synapse: 400).
+    Classic: the override's users map replaces the default one, so keep the creator at 100.
+    """
+    if not override or 'users' not in override or not creator:
+        return override
+    override = dict(override)
+    users = dict(override['users'])
+    if room_version is not None and str(room_version) not in CLASSIC_ROOM_VERSIONS:
+        users.pop(creator, None)
+    else:
+        users[creator] = max(users.get(creator, 100), 100)
+    override['users'] = users
+    return override
+
+
+def joined_members(api, room_id):
+    """Joined member IDs via the admin API, or fail."""
+    resp = api.get(f"rooms/{quote(room_id, safe='')}/members")
+    if resp['status_code'] != 200:
+        api.module.fail_json(msg=f"Failed to read members of {room_id}: HTTP {resp['status_code']} {resp['body']}")
+    return set(resp['body'].get('members', []))
+
+
 def create_room(module, homeserver_url, access_token, data):
     """Create a room using the Client-Server API."""
     url = f"{homeserver_url}/_matrix/client/v3/createRoom"
@@ -275,6 +342,7 @@ def run_module():
         room_id=dict(type='str', required=True),
         state=dict(type='str', default='info', choices=['present', 'absent', 'info', 'members', 'join']),
         user_id=dict(type='str'),
+        room_version=dict(type='str'),
         purge=dict(type='bool', default=True),
         block=dict(type='bool', default=False),
         room_name=dict(type='str'),
@@ -386,23 +454,32 @@ def run_module():
             pass
 
     elif state == 'join':
-        # Join room using the Client-Server API.
-        # The access_token owner is the user who joins.
-        # For invite-only rooms, the user must have a pending invite first
-        # (use invite param in state=present, or invite separately).
-        if module.check_mode:
+        if room_id.startswith('#'):
+            module.fail_json(msg=f"Could not resolve room alias: {room_id}")
+        target = module.params['user_id'] or get_whoami(
+            module, module.params['homeserver_url'], api.access_token)
+        if not target:
+            module.fail_json(msg="state=join: could not determine the user to join (whoami failed)")
+        result['user_id'] = target
+
+        if target in joined_members(api, room_id):
+            result['room'] = {'room_id': room_id}
+        elif module.check_mode:
             result['changed'] = True
         else:
-            # Use api._request to hit Client-Server API with self-healing
-            # We must use CLIENT_API_BASE instead of SYNAPSE_API_BASE
-            endpoint = f"rooms/{room_id}/join"
-            resp = api._request("POST", endpoint, data={}, api_version="client")
-
+            if module.params['user_id']:
+                # Admin API: joins another (local) user; Synapse invites first for invite-only rooms
+                resp = api.post(f"join/{quote(room_id, safe='')}", data={"user_id": target})
+            else:
+                # Client API: the token owner joins (needs an invite for invite-only rooms)
+                resp = api._request("POST", f"rooms/{quote(room_id, safe='')}/join",
+                                    data={}, api_version="client")
             if resp['status_code'] == 200:
                 result['changed'] = True
                 result['room'] = resp['body']
             else:
-                module.fail_json(msg=f"Failed to join room: {resp['body']}")
+                module.fail_json(msg=f"Failed to join {target} to {room_id}: "
+                                     f"HTTP {resp['status_code']} {resp['body']}")
 
     elif state == 'present':
         if current_room and 'error' not in current_room:
@@ -423,6 +500,10 @@ def run_module():
                     data['room_alias_name'] = module.params['room_alias_name']
                 if module.params['topic']:
                     data['topic'] = module.params['topic']
+                room_version = module.params['room_version'] or default_room_version(
+                    module, module.params['homeserver_url'], module.params['access_token'])
+                if module.params['room_version']:
+                    data['room_version'] = module.params['room_version']
 
                 # Determine the creating user so we can exclude from invites
                 creator = get_whoami(module, module.params['homeserver_url'],
@@ -456,6 +537,11 @@ def run_module():
                         "users_default": 0,
                     }
 
+                # Creator rule differs by room version (see room_version)
+                if 'power_level_content_override' in data:
+                    data['power_level_content_override'] = fix_creator_power(
+                        data['power_level_content_override'], creator, room_version)
+
                 # Guest access (initial_state event)
                 guest_access = module.params['guest_access']
                 if guest_access:
@@ -476,6 +562,7 @@ def run_module():
                     result['changed'] = True
                     result['room'] = resp['body']
                     result['power_levels_applied'] = 'power_level_content_override' in data
+                    result['room_version'] = room_version
                 else:
                     module.fail_json(
                         msg=f"Failed to create room: HTTP {resp['status_code']}",

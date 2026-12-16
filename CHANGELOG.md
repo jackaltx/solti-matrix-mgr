@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- synapse_room: `room_version` for state=present (defaults to the server's default)
+
+### Fixed
+
+- synapse_room: state=present no longer fails with 400 when the creator is listed in `admins`
+  on v12+ rooms (the creator is left out); on older room versions the creator is kept at 100,
+  since the power-level override replaces the default users map
+- synapse_room: state=join with `user_id` joins that user through the Synapse admin API
+  (it used to join the token owner and ignore `user_id`)
+- synapse_room: state=join is idempotent (a member already in the room reports changed=false)
+
 ## [1.1.0] - 2026-12-15
 
 ### Added
