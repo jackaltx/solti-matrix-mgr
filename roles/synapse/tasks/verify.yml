@@ -1,7 +1,9 @@
 ---
 # Check Synapse on localhost: health, client API, server well-known, admin login (then logout).
+# Read-only, so it runs in check mode too (check_mode: false).
 #   include_role: name=synapse tasks_from=verify   (needs synapse_server_name, synapse_admin_password)
 - name: Health
+  check_mode: false
   ansible.builtin.uri:
     url: "http://127.0.0.1:{{ synapse_port }}/health"
     return_content: true
@@ -9,12 +11,14 @@
   failed_when: _synapse_v_health.status != 200 or _synapse_v_health.content | trim != 'OK'
 
 - name: Client API versions
+  check_mode: false
   ansible.builtin.uri:
     url: "http://127.0.0.1:{{ synapse_port }}/_matrix/client/versions"
   register: _synapse_v_versions
   failed_when: (_synapse_v_versions.json.versions | default([])) | length == 0
 
 - name: Server well-known names this server
+  check_mode: false
   ansible.builtin.uri:
     url: "http://127.0.0.1:{{ synapse_port }}/.well-known/matrix/server"
     headers:
@@ -24,6 +28,7 @@
   when: synapse_serve_server_wellknown | bool
 
 - name: Admin logs in
+  check_mode: false
   ansible.builtin.uri:
     url: "http://127.0.0.1:{{ synapse_port }}/_matrix/client/v3/login"
     method: POST
@@ -36,6 +41,7 @@
   no_log: "{{ synapse_no_log }}"
 
 - name: Admin logs out (no token left behind)
+  check_mode: false
   ansible.builtin.uri:
     url: "http://127.0.0.1:{{ synapse_port }}/_matrix/client/v3/logout"
     method: POST
