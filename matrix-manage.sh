@@ -174,8 +174,12 @@ PRE_TASKS=$(cat <<'YAML'
           type: "m.login.password"
           user: "{{ matrix_admin_user }}"
           password: "{{ matrix_admin_password }}"
-        status_code: 200
+          initial_device_display_name: matrix-manage
+        status_code: [200, 429]
       register: _login
+      until: _login.status == 200     # Synapse's per-account login limit (~1 per 5.5 min): wait it out
+      retries: 6
+      delay: 60
       no_log: true
 
     - ansible.builtin.set_fact:

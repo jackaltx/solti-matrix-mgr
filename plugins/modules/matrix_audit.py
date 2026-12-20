@@ -12,7 +12,7 @@ description:
   - Reads users, rooms, room members and bot devices through the Synapse Admin API and compares
     them with the same declaration matrix_config converges to. Changes nothing.
   - Findings, each one line - a declared room that is missing; a declared member not joined or
-    invited; a bot in a room it isn't declared in; a room nobody declared that holds a bot, or no
+    invited; a bot in a room it isn't declared in; a declared power level the room doesn't have; a room nobody declared that holds a bot, or no
     one at all; an active local user nobody declared; a bot with more devices than max_devices.
   - Rooms whose members are all declared humans (family rooms, direct chats) are counted as
     personal and are not findings.
@@ -32,6 +32,9 @@ options:
     type: list
     elements: dict
     default: []
+  provisioner:
+    description: With access_token - the user matrix_config provisions as (its own level is left alone in classic rooms, so it isn't compared).
+    type: str
   max_devices: {description: A bot with more devices than this is a finding., type: int, default: 2}
   login_wait_max:
     description: When the admin login is rate-limited (HTTP 429), wait what Synapse asks, up to this many seconds, and retry.
@@ -142,16 +145,55 @@ def all_rooms(api):
             return rooms
 
 
-def present_members(api, room_id):
+# Room versions where the creator is an ordinary power-levels user (same as matrix_config).
+CLASSIC_ROOM_VERSIONS = {str(v) for v in range(1, 12)}
+
+
+def room_state(api, room_id):
+    return api.need("GET", "/_synapse/admin/v1/rooms/%s/state" % q(room_id), what="Room state").get('state', [])
+
+
+def state_content(state, ev_type):
+    for ev in state:
+        if ev.get('type') == ev_type and ev.get('state_key', '') == '':
+            return ev
+    return None
+
+
+def present_members(state):
     """Users joined or invited, from room state (an invite counts, as in matrix_config)."""
-    state = api.need("GET", "/_synapse/admin/v1/rooms/%s/state" % q(room_id), what="Room state").get('state', [])
     return set(ev['state_key'] for ev in state
                if ev.get('type') == 'm.room.member'
                and ev.get('content', {}).get('membership') in ('join', 'invite'))
 
 
+def power_level_gaps(state, members, domain, admin_user):
+    """Declared power levels the room doesn't have: [(user, declared, actual)]. Skips what
+    matrix_config skips: privileged creators (room v12+), else the provisioning admin."""
+    create = state_content(state, 'm.room.create') or {}
+    content = create.get('content', {})
+    if str(content.get('room_version', '1')) in CLASSIC_ROOM_VERSIONS:
+        skip = {admin_user} if admin_user else set()
+    else:
+        skip = {create.get('sender')} | set(content.get('additional_creators', []))
+    pl = (state_content(state, 'm.room.power_levels') or {}).get('content', {})
+    users, default = pl.get('users', {}), pl.get('users_default', 0)
+    gaps = []
+    for m in members:
+        if 'power_level' not in m:
+            continue
+        uid = full_id(m['user_id'], domain)
+        if uid in skip:
+            continue
+        actual = users.get(uid, default)
+        if actual != m['power_level']:
+            gaps.append((uid, m['power_level'], actual))
+    return gaps
+
+
 def audit(api, p):
     domain = p['domain']
+    admin_user = full_id(p['admin_user'], domain) if p.get('admin_user') else p.get('provisioner')
     humans = set(full_id(u, domain) for u in p['humans'])
     bots = set(full_id(u, domain) for u in p['bots'])
     findings = []
@@ -171,7 +213,8 @@ def audit(api, p):
             continue
         room_id = payload['room_id']
         declared_ids.add(room_id)
-        present = present_members(api, room_id)
+        state = room_state(api, room_id)
+        present = present_members(state)
         wanted = set(full_id(m['user_id'], domain) for m in room.get('members', []))
         problems = 0
         for user in sorted(wanted - present):
@@ -179,6 +222,9 @@ def audit(api, p):
             problems += 1
         for user in sorted((present - wanted) & bots):
             find("bot_not_declared_here", full_alias, "%s is in the room but not declared for it" % user)
+            problems += 1
+        for user, declared, actual in power_level_gaps(state, room.get('members', []), domain, admin_user):
+            find("power_level", full_alias, "%s has power level %s, declared %s" % (user, actual, declared))
             problems += 1
         rooms_ok += 0 if problems else 1
 
@@ -188,7 +234,7 @@ def audit(api, p):
         if room_id in declared_ids:
             continue
         label = room.get('canonical_alias') or room.get('name') or room_id
-        present = present_members(api, room_id)
+        present = present_members(room_state(api, room_id))
         local = set(u for u in present if u.endswith(':' + domain))
         if not present:
             find("room_empty", label, "no members; nothing declares it")
@@ -238,6 +284,7 @@ def main():
             humans=dict(type='list', elements='str', default=[]),
             bots=dict(type='list', elements='str', default=[]),
             rooms=dict(type='list', elements='dict', default=[]),
+            provisioner=dict(type='str'),
             max_devices=dict(type='int', default=2),
             login_wait_max=dict(type='int', default=360),
             validate_certs=dict(type='bool', default=True),
