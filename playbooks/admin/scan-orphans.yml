@@ -27,14 +27,14 @@
     # Override from inventory group_vars or -e to match your site.
     matrix_expected_users: "{{ matrix_bots | map(attribute='user_id') | list
       if matrix_bots is defined else
-      ['@admin', '@jackal', '@solti-logger', '@solti-matrix-watcher'] }}"
+      ['@admin', '@jackal', '@solti-logger'] }}"
 
     # Expected room aliases (local part only).
     matrix_expected_rooms: "{{ matrix_bots | selectattr('room', 'defined')
       | map(attribute='room') | selectattr('alias', 'defined')
       | map(attribute='alias') | list
       if matrix_bots is defined else
-      ['solti-verify', 'solti-ops'] }}"
+      [] }}"
 
     _vault_creds: "{{ lookup('community.hashi_vault.hashi_vault',
       'kv/data/infrastructure/' + matrix_vault_host + '/synapse',
