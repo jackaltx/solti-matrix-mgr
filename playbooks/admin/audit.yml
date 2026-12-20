@@ -1,0 +1,51 @@
+---
+# Matrix audit — read-only: compare the homeserver with the inventory's declared users and rooms.
+#
+# Uses the same declaration matrix_config / matrix-manage.sh provision use:
+# matrix_humans, matrix_bots, matrix_rooms (host_vars of the homeserver in the inventory).
+#
+# Usage:
+#   source ~/.secrets/LabProvision        # VAULT_ADDR + VAULT_TOKEN (admin password from Vault)
+#   ansible-playbook -i inventory/hosts playbooks/admin/audit.yml
+#   ansible-playbook -i inventory/hosts playbooks/admin/audit.yml -e matrix_audit_report=/tmp/audit.json
+#
+# matrix_audit_report: write {ok, findings, summary} as JSON to this path on the controller,
+# for a wrapper that posts the result (the play itself never fails on findings).
+
+- name: Matrix audit (read-only)
+  hosts: matrix_homeservers
+  connection: local
+  gather_facts: false
+
+  vars:
+    matrix_audit_max_devices: 2
+    matrix_audit_report: ""
+
+  tasks:
+    - name: Audit the homeserver against the declared config
+      jackaltx.solti_matrix_mgr.matrix_audit:
+        homeserver_url: "{{ matrix_homeserver_url }}"
+        admin_user: "{{ matrix_admin_user }}"
+        admin_password: "{{ matrix_admin_password }}"
+        domain: "{{ matrix_domain }}"
+        humans: "{{ matrix_humans | default([]) | map(attribute='user_id') | list }}"
+        bots: "{{ matrix_bots | default([]) | map(attribute='user_id') | list }}"
+        rooms: "{{ matrix_rooms | default([]) }}"
+        max_devices: "{{ matrix_audit_max_devices }}"
+      register: matrix_audit_result
+
+    - name: Findings
+      ansible.builtin.debug:
+        msg: "{{ ['All good: ' ~ (matrix_audit_result.summary | to_json)] if matrix_audit_result.ok
+                 else matrix_audit_result.findings | map(attribute='kind') | zip(
+                        matrix_audit_result.findings | map(attribute='subject'),
+                        matrix_audit_result.findings | map(attribute='detail')) | map('join', ' | ') | list }}"
+
+    - name: Write the report for a wrapper
+      ansible.builtin.copy:
+        content: "{{ {'ok': matrix_audit_result.ok, 'findings': matrix_audit_result.findings,
+                      'summary': matrix_audit_result.summary} | to_nice_json }}"
+        dest: "{{ matrix_audit_report }}"
+        mode: "0600"
+      when: matrix_audit_report | length > 0
+      check_mode: false

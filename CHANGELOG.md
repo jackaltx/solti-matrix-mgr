@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `matrix_audit` module (read-only): compares the homeserver with the declared `matrix_humans`,
+  `matrix_bots` and `matrix_rooms` — missing rooms or members, bots in rooms they aren't declared
+  for, undeclared rooms (rooms of declared humans only count as personal) and users, bots with
+  more than `max_devices` devices. Logs in once and out at the end.
+- `playbooks/admin/audit.yml` and `matrix-manage.sh audit config`; `-e matrix_audit_report=<file>`
+  writes the result as JSON for a wrapper (the play never fails on findings)
+
+### Changed
+- `scan-orphans.yml` fallback lists no longer expect matrix-watcher, `#solti-verify`, `#solti-ops`
+
 ## [2.0.0] - Unreleased
 
 The collection now covers a homeserver's whole life: install (the `synapse` role, moved from

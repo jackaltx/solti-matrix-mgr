@@ -19,6 +19,7 @@
 #   list users <alias|room-id>  List members of a room with power levels
 #   audit tokens                Audit admin user devices/access tokens
 #   audit orphans               Scan for orphaned users and rooms
+#   audit config                Compare the server with the declared users/rooms (matrix_audit)
 #
 # Examples:
 #   ./matrix-manage.sh -i inventory/hosts provision list
@@ -97,6 +98,7 @@ Commands:
 
   audit tokens                Audit admin access tokens/devices
   audit orphans               Scan for orphaned users and rooms
+  audit config                Compare the server with the declared users/rooms (matrix_audit)
 
 Options:
   -i INVENTORY    Inventory directory (or set SOLTI_INVENTORY env var)
@@ -690,7 +692,8 @@ case "$COMMAND" in
         case "$TARGET" in
             tokens)  TEMP_PLAYBOOK="${SCRIPT_DIR}/playbooks/admin/audit-tokens.yml"; trap - EXIT ;;
             orphans) TEMP_PLAYBOOK="${SCRIPT_DIR}/playbooks/admin/scan-orphans.yml"; trap - EXIT ;;
-            *) echo "ERROR: audit target must be 'tokens' or 'orphans'"; exit 1 ;;
+            config)  TEMP_PLAYBOOK="${SCRIPT_DIR}/playbooks/admin/audit.yml"; trap - EXIT ;;
+            *) echo "ERROR: audit target must be 'tokens', 'orphans' or 'config'"; exit 1 ;;
         esac
         ;;
     *) echo "ERROR: Unknown command: $COMMAND"; usage ;;
