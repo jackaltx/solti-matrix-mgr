@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `matrix_audit` module (read-only): compares the homeserver with the declared `matrix_humans`,
   `matrix_bots` and `matrix_rooms` — missing rooms or members, bots in rooms they aren't declared
   for, undeclared rooms (rooms of declared humans only count as personal) and users, bots with
-  more than `max_devices` devices. Logs in once and out at the end.
+  more than `max_devices` devices. Logs in once and out at the end; a rate-limited admin login
+  (429) waits what Synapse asks, up to `login_wait_max` seconds (360), and retries.
 - `playbooks/admin/audit.yml` and `matrix-manage.sh audit config`; `-e matrix_audit_report=<file>`
   writes the result as JSON for a wrapper (the play never fails on findings)
 

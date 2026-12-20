@@ -33,6 +33,10 @@ options:
     elements: dict
     default: []
   max_devices: {description: A bot with more devices than this is a finding., type: int, default: 2}
+  login_wait_max:
+    description: When the admin login is rate-limited (HTTP 429), wait what Synapse asks, up to this many seconds, and retry.
+    type: int
+    default: 360
   validate_certs: {description: Verify TLS., type: bool, default: true}
 '''
 
@@ -62,6 +66,7 @@ summary:
 '''
 
 import json
+import time
 
 from ansible.module_utils.basic import AnsibleModule
 from ansible.module_utils.urls import fetch_url
@@ -86,7 +91,9 @@ class Api(object):
             headers["Authorization"] = "Bearer %s" % self.token
         data = json.dumps(body) if body is not None else None
         resp, info = fetch_url(self.module, self.base + path, headers=headers, method=method, data=data)
-        raw = resp.read() if resp else info.get('body')
+        raw = resp.read() if resp else None
+        if not raw:                     # on HTTP errors fetch_url has already read the body into info
+            raw = info.get('body')
         try:
             payload = json.loads(raw) if raw else None
         except ValueError:
@@ -232,6 +239,7 @@ def main():
             bots=dict(type='list', elements='str', default=[]),
             rooms=dict(type='list', elements='dict', default=[]),
             max_devices=dict(type='int', default=2),
+            login_wait_max=dict(type='int', default=360),
             validate_certs=dict(type='bool', default=True),
         ),
         supports_check_mode=True,
@@ -244,12 +252,17 @@ def main():
 
     logged_in = False
     if p['admin_user']:
-        status, body = api.call("POST", "/_matrix/client/v3/login", {
-            "type": "m.login.password",
-            "identifier": {"type": "m.id.user", "user": full_id(p['admin_user'], p['domain'])},
-            "password": p['admin_password'],
-            "initial_device_display_name": "matrix_audit",
-        }, token=False)
+        for attempt in range(3):
+            status, body = api.call("POST", "/_matrix/client/v3/login", {
+                "type": "m.login.password",
+                "identifier": {"type": "m.id.user", "user": full_id(p['admin_user'], p['domain'])},
+                "password": p['admin_password'],
+                "initial_device_display_name": "matrix_audit",
+            }, token=False)
+            wait_ms = (body or {}).get('retry_after_ms', 0) if status == 429 else 0
+            if status != 429 or attempt == 2 or wait_ms > p['login_wait_max'] * 1000:
+                break
+            time.sleep(wait_ms / 1000.0 + 1)      # Synapse's per-account login limit (~1 per 5.5 min)
         if status != 200 or not body or not body.get('access_token'):
             module.fail_json(msg="Admin login failed: HTTP %s" % status)
         api.token = body['access_token']
