@@ -1,0 +1,154 @@
+---
+# Back up Synapse: PostgreSQL dump + local media + manifest, copied to the controller.
+# Synapse is stopped while the dump and the media tar are taken (a consistent pair), and always
+# started again. Sets synapse_backup_last (the controller directory) for later tasks.
+#   include_role: name=synapse tasks_from=backup   (needs synapse_server_name, synapse_backup_dest)
+- name: Check the backup destination on the controller
+  ansible.builtin.stat:
+    path: "{{ synapse_backup_dest }}"
+  register: _synapse_b_dest
+  delegate_to: localhost
+  become: false
+  failed_when: >-
+    synapse_server_name | length == 0 or synapse_backup_dest | length == 0
+    or not _synapse_b_dest.stat.exists or not _synapse_b_dest.stat.isdir
+
+- name: Name this backup
+  ansible.builtin.set_fact:
+    _synapse_b_stamp: "{{ now(utc=true, fmt='%Y%m%d-%H%M%S') }}"
+
+- name: Backup directory name
+  ansible.builtin.set_fact:
+    _synapse_b_name: "{{ synapse_server_name }}-{{ _synapse_b_stamp }}"
+
+- name: Synapse version
+  ansible.builtin.command: dpkg-query -W -f=${Version} matrix-synapse-py3
+  register: _synapse_b_version
+  changed_when: false
+
+- name: Fresh remote work directory (0700)
+  ansible.builtin.file:
+    path: "{{ synapse_backup_remote_tmp }}"
+    state: "{{ item }}"
+    mode: "0700"
+  loop: [absent, directory]
+
+- name: Dump and media tar with Synapse stopped
+  block:
+    - name: Stop Synapse
+      ansible.builtin.systemd_service:
+        name: "{{ synapse_service }}"
+        state: stopped
+
+    - name: Row counts
+      ansible.builtin.command:
+        argv:
+          - runuser
+          - -u
+          - postgres
+          - --
+          - psql
+          - -d
+          - "{{ synapse_db_name }}"
+          - -tAc
+          - >-
+            select json_build_object('rooms', (select count(*) from rooms),
+            'events', (select count(*) from events), 'users', (select count(*) from users),
+            'local_media', (select count(*) from local_media_repository))
+      register: _synapse_b_counts
+      changed_when: false
+
+    - name: pg_dump (custom format)
+      ansible.builtin.shell: >-
+        set -o pipefail;
+        runuser -u postgres -- pg_dump -Fc {{ synapse_db_name | quote }}
+        > {{ synapse_backup_remote_tmp }}/synapse.pgdump
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Tar local media (local_content, local_thumbnails; either may not exist yet)
+      ansible.builtin.shell: |
+        set -eu
+        cd {{ synapse_media_store_path | quote }}
+        dirs=""
+        for d in local_content local_thumbnails; do [ -d "$d" ] && dirs="$dirs $d"; done
+        tar -czf {{ synapse_backup_remote_tmp }}/media.tar.gz -T /dev/null $dirs
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+  always:
+    - name: Start Synapse
+      ansible.builtin.systemd_service:
+        name: "{{ synapse_service }}"
+        state: started
+
+    - name: Wait for Synapse to answer
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ synapse_port }}/health"
+      register: _synapse_b_health
+      until: _synapse_b_health.status == 200
+      retries: 30
+      delay: 2
+
+- name: Checksums
+  ansible.builtin.stat:
+    path: "{{ synapse_backup_remote_tmp }}/{{ item }}"
+    checksum_algorithm: sha256
+  loop: [synapse.pgdump, media.tar.gz]
+  register: _synapse_b_sums
+
+- name: Backup directory on the controller (0700)
+  ansible.builtin.file:
+    path: "{{ synapse_backup_dest }}/{{ _synapse_b_name }}"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+  become: false
+
+- name: Copy the files to the controller
+  ansible.builtin.fetch:
+    src: "{{ synapse_backup_remote_tmp }}/{{ item }}"
+    dest: "{{ synapse_backup_dest }}/{{ _synapse_b_name }}/{{ item }}"
+    flat: true
+    validate_checksum: true
+  loop: [synapse.pgdump, media.tar.gz]
+
+- name: Files are 0600
+  ansible.builtin.file:
+    path: "{{ synapse_backup_dest }}/{{ _synapse_b_name }}/{{ item }}"
+    mode: "0600"
+  loop: [synapse.pgdump, media.tar.gz]
+  delegate_to: localhost
+  become: false
+
+- name: Manifest
+  ansible.builtin.copy:
+    dest: "{{ synapse_backup_dest }}/{{ _synapse_b_name }}/manifest.json"
+    mode: "0600"
+    content: "{{ _synapse_b_manifest | to_nice_json }}\n"
+  vars:
+    _synapse_b_manifest:
+      server_name: "{{ synapse_server_name }}"
+      synapse_version: "{{ _synapse_b_version.stdout }}"
+      created_utc: "{{ _synapse_b_stamp }}"
+      counts: "{{ _synapse_b_counts.stdout | from_json }}"
+      sha256: "{{ dict(_synapse_b_sums.results | map(attribute='item') | zip(_synapse_b_sums.results | map(attribute='stat.checksum'))) }}"
+  delegate_to: localhost
+  become: false
+
+- name: Remove the remote work directory
+  ansible.builtin.file:
+    path: "{{ synapse_backup_remote_tmp }}"
+    state: absent
+
+- name: Remember where it went
+  ansible.builtin.set_fact:
+    synapse_backup_last: "{{ synapse_backup_dest }}/{{ _synapse_b_name }}"
+
+- name: Summary
+  ansible.builtin.debug:
+    msg: >-
+      Backup of {{ synapse_server_name }} (Synapse {{ _synapse_b_version.stdout }}):
+      {{ synapse_backup_last }} — {{ _synapse_b_counts.stdout }}

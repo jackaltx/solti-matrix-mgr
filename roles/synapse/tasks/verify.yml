@@ -51,6 +51,42 @@
     body: {}
   no_log: "{{ synapse_no_log }}"
 
+# After a restore: the data is at least what the backup held (later steps may add events)
+- name: Row counts against a backup manifest
+  when: synapse_restore_manifest | length > 0
+  block:
+    - name: Read the manifest
+      ansible.builtin.set_fact:
+        _synapse_v_manifest: "{{ lookup('ansible.builtin.file', synapse_restore_manifest) | from_json }}"
+
+    - name: Row counts
+      check_mode: false
+      ansible.builtin.command:
+        argv:
+          - runuser
+          - -u
+          - postgres
+          - --
+          - psql
+          - -d
+          - "{{ synapse_db_name }}"
+          - -tAc
+          - >-
+            select json_build_object('rooms', (select count(*) from rooms),
+            'events', (select count(*) from events), 'users', (select count(*) from users),
+            'local_media', (select count(*) from local_media_repository))
+      register: _synapse_v_counts
+      changed_when: false
+
+    - name: Counts are at least the manifest's
+      ansible.builtin.assert:
+        that: (_synapse_v_counts.stdout | from_json)[item.key] | int >= item.value | int
+        fail_msg: "{{ item.key }}: {{ (_synapse_v_counts.stdout | from_json)[item.key] }} now, {{ item.value }} in the backup"
+        quiet: true
+      loop: "{{ _synapse_v_manifest.counts | dict2items }}"
+      loop_control:
+        label: "{{ item.key }} >= {{ item.value }}"
+
 - name: Summary
   ansible.builtin.debug:
     msg: >-

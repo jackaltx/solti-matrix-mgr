@@ -1,0 +1,147 @@
+---
+# Restore Synapse from a backup made by backup.yml (a directory on the controller).
+# Refuses a backup of another server, a backup from a newer Synapse, or a file whose checksum
+# does not match. Replaces the database (dropped and recreated UTF8 / C, owner synapse_db_user)
+# and the local media. If the restore fails part-way, Synapse is left STOPPED: started on a
+# half-restored database it would be a broken server with this server's identity.
+#   include_role: name=synapse tasks_from=restore   (needs synapse_server_name, synapse_restore_from)
+- name: Read the manifest
+  ansible.builtin.set_fact:
+    _synapse_r_manifest: "{{ lookup('ansible.builtin.file', synapse_restore_from ~ '/manifest.json') | from_json }}"
+  when: synapse_restore_from | length > 0
+
+- name: Installed Synapse version
+  ansible.builtin.command: dpkg-query -W -f=${Version} matrix-synapse-py3
+  register: _synapse_r_version
+  changed_when: false
+
+- name: Check the backup belongs here
+  ansible.builtin.assert:
+    that:
+      - synapse_restore_from | length > 0
+      - _synapse_r_manifest.server_name == synapse_server_name
+      - (_synapse_r_manifest.synapse_version | regex_replace('[+~].*$', ''))
+        is version(_synapse_r_version.stdout | regex_replace('[+~].*$', ''), '<=')
+    fail_msg: >-
+      Refusing: backup is of {{ _synapse_r_manifest.server_name | default('?') }}
+      (Synapse {{ _synapse_r_manifest.synapse_version | default('?') }}), this is
+      {{ synapse_server_name }} (Synapse {{ _synapse_r_version.stdout }})
+    quiet: true
+
+- name: Checksums of the backup files on the controller
+  ansible.builtin.stat:
+    path: "{{ synapse_restore_from }}/{{ item.key }}"
+    checksum_algorithm: sha256
+  loop: "{{ _synapse_r_manifest.sha256 | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  register: _synapse_r_sums
+  failed_when: not _synapse_r_sums.stat.exists or _synapse_r_sums.stat.checksum != item.value
+  delegate_to: localhost
+  become: false
+
+- name: Fresh remote work directory (0700)
+  ansible.builtin.file:
+    path: "{{ synapse_backup_remote_tmp }}"
+    state: "{{ item }}"
+    mode: "0700"
+  loop: [absent, directory]
+
+- name: Upload the backup files
+  ansible.builtin.copy:
+    src: "{{ synapse_restore_from }}/{{ item }}"
+    dest: "{{ synapse_backup_remote_tmp }}/{{ item }}"
+    mode: "0600"
+  loop: [synapse.pgdump, media.tar.gz]
+
+- name: Restore with Synapse stopped
+  block:
+    - name: Stop Synapse
+      ansible.builtin.systemd_service:
+        name: "{{ synapse_service }}"
+        state: stopped
+
+    - name: Drop and recreate the database (as step 3 makes it)
+      ansible.builtin.command:
+        argv:
+          - runuser
+          - -u
+          - postgres
+          - --
+          - psql
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -c
+          - >-
+            select pg_terminate_backend(pid) from pg_stat_activity
+            where datname = '{{ synapse_db_name }}' and pid <> pg_backend_pid()
+          - -c
+          - drop database if exists "{{ synapse_db_name }}"
+          - -c
+          - >-
+            create database "{{ synapse_db_name }}" owner "{{ synapse_db_user }}"
+            encoding 'UTF8' lc_collate 'C' lc_ctype 'C' template template0
+      changed_when: true
+
+    - name: pg_restore (objects owned by the Synapse user)
+      ansible.builtin.shell: >-
+        set -o pipefail;
+        runuser -u postgres -- pg_restore --no-owner --role={{ synapse_db_user | quote }}
+        --exit-on-error -d {{ synapse_db_name | quote }}
+        < {{ synapse_backup_remote_tmp }}/synapse.pgdump
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Replace local media
+      ansible.builtin.shell: |
+        set -eu
+        cd {{ synapse_media_store_path | quote }}
+        rm -rf local_content local_thumbnails
+        tar -xzf {{ synapse_backup_remote_tmp }}/media.tar.gz
+        for d in local_content local_thumbnails; do
+          [ -d "$d" ] && chown -R --reference=. "$d"
+        done
+        true
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Start Synapse
+      ansible.builtin.systemd_service:
+        name: "{{ synapse_service }}"
+        state: started
+
+    - name: Wait for Synapse to answer
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ synapse_port }}/health"
+      register: _synapse_r_health
+      until: _synapse_r_health.status == 200
+      retries: 60
+      delay: 2
+
+  rescue:
+    - name: Stop Synapse (do not run on a half-restored database)
+      ansible.builtin.systemd_service:
+        name: "{{ synapse_service }}"
+        state: stopped
+
+    - name: Restore failed
+      ansible.builtin.fail:
+        msg: >-
+          Restore of {{ synapse_restore_from }} failed at "{{ ansible_failed_task.name }}";
+          Synapse is left stopped, the uploaded files are in {{ synapse_backup_remote_tmp }}.
+
+- name: Remove the remote work directory
+  ansible.builtin.file:
+    path: "{{ synapse_backup_remote_tmp }}"
+    state: absent
+
+- name: Summary
+  ansible.builtin.debug:
+    msg: >-
+      Restored {{ synapse_server_name }} from {{ synapse_restore_from }}
+      (Synapse {{ _synapse_r_manifest.synapse_version }} → {{ _synapse_r_version.stdout }}):
+      {{ _synapse_r_manifest.counts | to_json }}

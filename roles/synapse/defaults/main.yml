@@ -32,3 +32,13 @@ synapse_admin_password: ""                  # required
 
 synapse_package_state: present              # latest to upgrade
 synapse_no_log: "{{ mylab_nolog | default(true) }}"
+
+# ── backup / restore (tasks_from: backup, restore) ──────────────────────────
+# A backup = PostgreSQL dump + local media (remote media is a cache, left out) + manifest.json,
+# copied to synapse_backup_dest/<server_name>-<timestamp>/ on the controller (dir 0700, files 0600:
+# the dump holds access tokens). Synapse is stopped while it is taken. The signing key and other
+# secrets are NOT in it: they come from your secret store, as on a rebuild.
+synapse_backup_dest: ""                     # controller directory, must exist (e.g. an NFS share)
+synapse_backup_remote_tmp: /var/tmp/synapse-backup
+synapse_restore_from: ""                    # restore: a backup directory made by backup.yml
+synapse_restore_manifest: ""                # verify: optional manifest.json; row counts must be >= its

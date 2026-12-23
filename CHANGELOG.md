@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   declared humans only count as personal) and users, bots with
   more than `max_devices` devices. Logs in once and out at the end; a rate-limited admin login
   (429) waits what Synapse asks, up to `login_wait_max` seconds (360), and retries.
+- `synapse` role (**untested**, parked 2026-12-23): `tasks/backup.yml` and `tasks/restore.yml` — PostgreSQL dump + local media +
+  manifest to a controller directory (`synapse_backup_dest`; 0700/0600), Synapse stopped while it
+  is taken; restore checks server name, Synapse version and checksums, leaves Synapse stopped if it
+  fails part-way. `verify.yml` compares row counts with a manifest (`synapse_restore_manifest`)
 - `playbooks/admin/audit.yml` and `matrix-manage.sh audit config`; `-e matrix_audit_report=<file>`
   writes the result as JSON for a wrapper (the play never fails on findings)
 
